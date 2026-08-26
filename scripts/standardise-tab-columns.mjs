@@ -131,6 +131,32 @@ function planMoves(current, target) {
   return { steps, resulting: live };
 }
 
+/**
+ * Minimal plan: put MQ in place starting at `start`, leaving every other column
+ * where it is. Missing headers are inserted blank; misplaced ones are moved.
+ */
+function planMq(current, mq, start) {
+  const live = current.slice();
+  const steps = [];
+
+  mq.forEach((want, n) => {
+    const pos = start + n;
+    if (key(live[pos] ?? "") === key(want)) return;
+
+    const at = live.findIndex((h, i) => i !== pos && key(h) === key(want));
+    if (at === -1) {
+      steps.push({ type: "insert", index: pos, header: want });
+      live.splice(pos, 0, want);
+      return;
+    }
+    steps.push({ type: "move", from: at, to: pos, header: want });
+    const [moved] = live.splice(at, 1);
+    live.splice(pos, 0, moved);
+  });
+
+  return { steps, resulting: live };
+}
+
 async function main() {
   loadEnvLocal();
   const argv = process.argv.slice(2);
@@ -139,6 +165,11 @@ async function main() {
   const apply = has("--apply");
   const doBackup = has("--backup");
   const onlyTab = val("--tab") ? normTab(val("--tab")) : null;
+  // --mq-only: touch nothing except the M..Q window, so a tab with its own
+  // layout elsewhere keeps it. This is what the country tabs actually need.
+  const mqOnly = has("--mq-only");
+  const MQ = ["DO RECEIVE DATE", "BOOKING NO", "TRANSPORTER", "Type", "Plant"];
+  const MQ_START = 12; // column M
 
   const SHEETS = { july: process.env.BAJAJ_SHEET_ID, august: "1kyhxcIp4AzEQE1Tptioo-tgFpqgBCNeWbve01Kpq2RQ" };
   const sheetArg = val("--sheet");
@@ -178,8 +209,12 @@ async function main() {
         console.log(`  💾 ${title}: ${dataRows} data rows backed up → ${path.basename(file)}`);
       }
 
-      const { steps, resulting } = planMoves(current, target);
-      const ok = target.every((t, i) => key(t) === key(resulting[i] ?? ""));
+      const { steps, resulting } = mqOnly
+        ? planMq(current, MQ, MQ_START)
+        : planMoves(current, target);
+      const ok = mqOnly
+        ? MQ.every((t, i) => key(t) === key(resulting[MQ_START + i] ?? ""))
+        : target.every((t, i) => key(t) === key(resulting[i] ?? ""));
       console.log(`\n  ── ${title} (${current.filter(Boolean).length} cols, ${dataRows} rows) — ${steps.length} change(s)${ok ? "" : "  ⚠ PLAN DOES NOT REACH TARGET"}`);
       for (const s of steps) {
         console.log(s.type === "insert"
@@ -217,7 +252,9 @@ async function main() {
       }
 
       const after = ((await readRange(token, id, `'${title.replace(/'/g, "''")}'!A1:CZ1`)).values?.[0] ?? []).map(norm);
-      const good = target.every((t, i) => key(t) === key(after[i] ?? ""));
+      const good = mqOnly
+        ? MQ.every((t, i) => key(t) === key(after[MQ_START + i] ?? ""))
+        : target.every((t, i) => key(t) === key(after[i] ?? ""));
       console.log(good
         ? `     ✅ ${title} now matches the reference layout`
         : `     ❌ ${title} MISMATCH after apply — got: ${after.slice(0, 20).join(" | ")}`);
