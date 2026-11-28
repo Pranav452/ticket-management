@@ -1,17 +1,18 @@
 /**
- * Bajaj ops workbook — auto-sort by TRANSPORTER.
+ * Bajaj ops workbook — auto-sort by TRANSPORTER, then VSL NAME.
  *
- * When a TRANSPORTER cell is filled on a country tab, that tab re-sorts so rows
- * with a transporter rise to the top and blank ones fall to the bottom.
+ * When a TRANSPORTER (or VSL NAME) cell is filled on a country tab, that tab
+ * re-sorts with a two-key sort:
+ *   1. TRANSPORTER  (ascending — blanks fall to the bottom)
+ *   2. VSL NAME     (ascending — within each transporter, group by vessel)
+ * so a row lands next to the other loads going on the same vessel.
  *
  * Paste this into Extensions > Apps Script in EACH monthly workbook (July,
  * August, and every new month), replacing the previous version.
  *
- * Why this replaces the old script: the old one hardcoded column 13 (M) as
- * TRANSPORTER. That column has since moved — it is O on most tabs and P on
- * "Sri Lanka parts and frames" — so it was silently sorting by Agent or by
- * DO RECEIVE DATE instead. This version looks the column up BY HEADER NAME on
- * every run, so it keeps working no matter how the columns are rearranged.
+ * Columns are looked up BY HEADER NAME on every run, so the sort keeps working
+ * no matter how the columns are rearranged. VSL NAME is matched exactly so it
+ * never grabs the "FINAL VSL SOB" column.
  */
 
 /** Tabs to keep sorted. Names are matched loosely, so "frams" vs "frames" both work. */
@@ -26,8 +27,15 @@ var COUNTRY_TABS = [
   'Nigeria'
 ];
 
-/** The header whose column drives the sort. */
-var SORT_HEADER = 'TRANSPORTER';
+/**
+ * Sort keys in priority order. Each key lists the header spellings it accepts
+ * (exact, case/space-insensitive). The first key (TRANSPORTER) is required;
+ * later keys are added to the sort only when their header exists on the tab.
+ */
+var SORT_KEYS = [
+  { label: 'TRANSPORTER', aliases: ['TRANSPORTER'] },
+  { label: 'VSL NAME',    aliases: ['VSL NAME', 'VESSEL NAME', 'VSL', 'VESSEL'] }
+];
 
 /* ─────────────────────────────────────────────────────────────────────────── */
 
@@ -44,34 +52,57 @@ function isCountryTab_(name) {
 }
 
 /**
- * 1-based index of the TRANSPORTER column on this sheet, or 0 when the header
- * is missing. Read fresh each time — that is what makes column moves harmless.
+ * 1-based index of the first column whose header matches any of `aliases`
+ * (exact match after normalising), or 0 when none is present. Read fresh each
+ * time — that is what makes column moves harmless.
  */
-function transporterColumn_(sheet) {
+function headerColumn_(sheet, aliases) {
   var headerRow = sheet.getFrozenRows() || 1;
   var lastCol = sheet.getLastColumn();
   if (lastCol < 1) return 0;
 
   var headers = sheet.getRange(headerRow, 1, 1, lastCol).getValues()[0];
   for (var i = 0; i < headers.length; i++) {
-    if (normalise_(headers[i]) === SORT_HEADER) return i + 1;
+    var h = normalise_(headers[i]);
+    for (var a = 0; a < aliases.length; a++) {
+      if (h === normalise_(aliases[a])) return i + 1;
+    }
   }
   return 0;
 }
 
-function sortByTransporter_(sheet) {
-  var col = transporterColumn_(sheet);
-  if (!col) return false;
+/** Column index of the primary (TRANSPORTER) sort key, or 0. */
+function transporterColumn_(sheet) {
+  return headerColumn_(sheet, SORT_KEYS[0].aliases);
+}
+
+/**
+ * Build the multi-key sort spec [{column, ascending}] from SORT_KEYS — only the
+ * keys whose header is present. Empty when even TRANSPORTER is missing.
+ */
+function buildSortSpec_(sheet) {
+  var spec = [];
+  for (var i = 0; i < SORT_KEYS.length; i++) {
+    var col = headerColumn_(sheet, SORT_KEYS[i].aliases);
+    if (col) spec.push({ column: col, ascending: true });
+  }
+  // A spec that does not start with TRANSPORTER means TRANSPORTER was missing.
+  if (!spec.length || spec[0].column !== transporterColumn_(sheet)) return [];
+  return spec;
+}
+
+function sortCountryTab_(sheet) {
+  var spec = buildSortSpec_(sheet);
+  if (!spec.length) return false;
 
   var headerRows = sheet.getFrozenRows() || 1;
   var lastRow = sheet.getLastRow();
   var lastCol = sheet.getLastColumn();
   if (lastRow <= headerRows) return false;
 
-  // Ascending: Sheets always pushes blank cells to the bottom, so filled
-  // transporters end up on top, alphabetically.
-  sheet.getRange(headerRows + 1, 1, lastRow - headerRows, lastCol)
-       .sort({ column: col, ascending: true });
+  // Two-key sort: TRANSPORTER first (blanks sink), then VSL NAME within each
+  // transporter so matching vessels sit together.
+  sheet.getRange(headerRows + 1, 1, lastRow - headerRows, lastCol).sort(spec);
   return true;
 }
 
@@ -82,17 +113,21 @@ function onEdit(e) {
   var sheet = e.range.getSheet();
   if (!isCountryTab_(sheet.getName())) return;
 
-  var col = transporterColumn_(sheet);
-  if (!col) return;
-
-  // Ignore edits that do not touch the TRANSPORTER column.
-  if (e.range.getColumn() > col || e.range.getLastColumn() < col) return;
+  var transporterCol = transporterColumn_(sheet);
+  if (!transporterCol) return;
+  var vesselCol = headerColumn_(sheet, SORT_KEYS[1].aliases);
 
   // Ignore edits to the header row itself.
   var headerRows = sheet.getFrozenRows() || 1;
   if (e.range.getLastRow() <= headerRows) return;
 
-  sortByTransporter_(sheet);
+  // Re-sort only when the edit touches TRANSPORTER or VSL NAME.
+  var c0 = e.range.getColumn(), c1 = e.range.getLastColumn();
+  var touchesTransporter = c0 <= transporterCol && c1 >= transporterCol;
+  var touchesVessel = vesselCol && c0 <= vesselCol && c1 >= vesselCol;
+  if (!touchesTransporter && !touchesVessel) return;
+
+  sortCountryTab_(sheet);
 }
 
 /**
@@ -107,34 +142,38 @@ function sortAllCountrySheets() {
     var name = sheet.getName();
     if (!isCountryTab_(name)) return;
 
-    var col = transporterColumn_(sheet);
-    if (!col) { report.push(name + ': no TRANSPORTER header found — skipped'); return; }
+    var tCol = transporterColumn_(sheet);
+    if (!tCol) { report.push(name + ': no TRANSPORTER header found — skipped'); return; }
 
-    sortByTransporter_(sheet);
-    report.push(name + ': sorted by column ' + columnLetter_(col));
+    sortCountryTab_(sheet);
+    var vCol = headerColumn_(sheet, SORT_KEYS[1].aliases);
+    report.push(name + ': sorted by ' + columnLetter_(tCol) +
+      (vCol ? ' then ' + columnLetter_(vCol) : ' (no VSL NAME column)'));
   });
 
   var message = report.length ? report.join('\n') : 'No country tabs found in this workbook.';
   Logger.log(message);
   try {
-    SpreadsheetApp.getActiveSpreadsheet().toast(message, 'Transporter sort', 8);
+    SpreadsheetApp.getActiveSpreadsheet().toast(message, 'Transporter + vessel sort', 8);
   } catch (err) { /* toast is unavailable when run headless */ }
 }
 
-/** Shows where TRANSPORTER sits on each tab, without changing anything. */
+/** Shows where TRANSPORTER and VSL NAME sit on each tab, without changing anything. */
 function checkTransporterColumns() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var report = [];
 
   ss.getSheets().forEach(function (sheet) {
     if (!isCountryTab_(sheet.getName())) return;
-    var col = transporterColumn_(sheet);
-    report.push(sheet.getName() + ': ' + (col ? columnLetter_(col) : 'HEADER MISSING'));
+    var tCol = transporterColumn_(sheet);
+    var vCol = headerColumn_(sheet, SORT_KEYS[1].aliases);
+    report.push(sheet.getName() + ': TRANSPORTER ' + (tCol ? columnLetter_(tCol) : 'MISSING') +
+      ' · VSL NAME ' + (vCol ? columnLetter_(vCol) : 'MISSING'));
   });
 
   Logger.log(report.join('\n'));
   try {
-    SpreadsheetApp.getUi().alert('TRANSPORTER column per tab', report.join('\n'), SpreadsheetApp.getUi().ButtonSet.OK);
+    SpreadsheetApp.getUi().alert('Sort columns per tab', report.join('\n'), SpreadsheetApp.getUi().ButtonSet.OK);
   } catch (err) { /* no UI when run headless */ }
 }
 
