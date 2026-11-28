@@ -9,7 +9,7 @@ import { usePrivacyMode, useUpdatePrivacyMode } from "@/lib/queries/bajaj";
 import { cn } from "@/lib/utils";
 import {
   LogOut, User, Shield, Bell, Palette, ChevronRight, Check,
-  Globe, Moon, Sun, EyeOff,
+  Globe, Moon, Sun,
 } from "lucide-react";
 
 type Tab = "profile" | "appearance" | "notifications" | "security";
@@ -83,7 +83,7 @@ export default function SettingsPage() {
   const [resetLoading, setResetLoading] = useState(false);
   const [resetMsg, setResetMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  // Deep link: /bajaj/settings#security (privacy banner "Turn off") opens the
+  // Deep link: /bajaj/settings#security opens the
   // Security tab — on mount and on hash changes while already on this page.
   useEffect(() => {
     function syncTabFromHash() {
@@ -307,8 +307,9 @@ export default function SettingsPage() {
           {/* ── Security tab ────────────────────────────────────────── */}
           {tab === "security" && (
             <div>
-              {/* Global flag (app_config) — admins toggle; everyone else just sees a notice when on. */}
-              {isAdmin ? (
+              {/* Global flag (app_config). Deliberately silent: only admins see this
+                  switch — nothing tells other users that masking is on. */}
+              {isAdmin && (
                 <Section
                   title="Privacy mode"
                   description="Show work-order numbers, brand and variant as **** for every user — board, spreadsheet, detail, search, live map and exports. Use this when showing the app to a client."
@@ -341,11 +342,6 @@ export default function SettingsPage() {
                     </p>
                   )}
                 </Section>
-              ) : privacyOn && (
-                <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">
-                  <EyeOff className="size-4 flex-shrink-0 mt-0.5" />
-                  <p>Privacy mode is on — work-order numbers, brand and variant are hidden. Set by an admin.</p>
-                </div>
               )}
 
               <Section title="Password" description="Manage your authentication settings.">
