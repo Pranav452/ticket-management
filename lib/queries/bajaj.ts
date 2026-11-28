@@ -1,7 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient, replaceEqualDeep } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+import { announceConfigSync } from "@/lib/bajaj/privacy-channel";
+import { useAuthStore } from "@/lib/stores/auth-store";
 import type {
   BajajModule,
   BajajStatus,
@@ -38,24 +41,34 @@ function buildQS(params: Record<string, string | number | undefined | null>): st
 
 // ─── Modules ──────────────────────────────────────────────────────────────────
 
+const MODULES_KEY = ["bajaj", "modules"] as const;
+const MODULES_STALE_MS = 60_000;
+const fetchModules = () => apiFetch<BajajModule[]>("/api/bajaj/modules");
+
+/** Modules from the shared ["bajaj","modules"] cache — one request per board
+ * visit no matter how many hooks need slug → id (in-flight fetches dedupe). */
+function ensureModules(qc: QueryClient): Promise<BajajModule[]> {
+  return qc.ensureQueryData({ queryKey: MODULES_KEY, queryFn: fetchModules, staleTime: MODULES_STALE_MS });
+}
+
 export function useBajajModules() {
   return useQuery<BajajModule[]>({
-    queryKey: ["bajaj", "modules"],
-    queryFn:  () => apiFetch("/api/bajaj/modules"),
-    staleTime: 60_000,
+    queryKey: MODULES_KEY,
+    queryFn:  fetchModules,
+    staleTime: MODULES_STALE_MS,
   });
 }
 
 // ─── Board Config ─────────────────────────────────────────────────────────────
 // Components call useBajajBoardConfig(moduleSlug) — we map slug → module_id
-// via a two-step fetch.
+// via the cached modules list.
 
 export function useBajajBoardConfig(moduleSlug: string) {
+  const qc = useQueryClient();
   return useQuery<BajajBoardConfig | null>({
     queryKey: ["bajaj", "board-config", moduleSlug],
     queryFn:  async () => {
-      // fetch all modules to resolve slug → id
-      const modules: BajajModule[] = await apiFetch("/api/bajaj/modules");
+      const modules = await ensureModules(qc);
       const mod = modules.find((m) => m.slug === moduleSlug);
       if (!mod) return null;
       return apiFetch<BajajBoardConfig>(
@@ -89,23 +102,70 @@ export function useUpdateBajajBoardConfig() {
 
 export interface BajajPrivacyConfig {
   enabled: boolean;
-  updated_at: string | null;
-  updated_by: string | null;
+  /** Admin-only — non-admins receive just { enabled }. */
+  updated_at?: string | null;
+  updated_by?: string | null;
 }
 
-/** Server instances cache the flag for 5s (lib/bajaj/privacy.ts TTL_MS), so a
+/** Server instances cache the flag for 1s (lib/bajaj/privacy.ts TTL_MS), so a
  * refetch right after a flip may still be served under the old flag — every
- * client resync is repeated once after this delay. */
-export const PRIVACY_RESYNC_MS = 6_000;
+ * client resync is repeated once after this delay. Must stay above TTL_MS. */
+export const PRIVACY_RESYNC_MS = 1_500;
 
-export function usePrivacyMode() {
+/** Query families whose payloads carry masked fields — the only ones a privacy
+ * flip needs to refetch (modules, statuses, board config, users… are unaffected).
+ * Any family whose name contains "work-order" is included automatically (e.g.
+ * the home page's "recently-updated-work-orders"), so a new work-order screen
+ * can't silently drop out of the resync. */
+const PRIVACY_SENSITIVE = new Set([
+  "audit-logs", "analytics", "reminders", "search", "validation",
+]);
+
+function isPrivacySensitiveKey(key: readonly unknown[]): boolean {
+  if (key[0] !== "bajaj") return false;
+  const family = String(key[1]);
+  return family.includes("work-order") || PRIVACY_SENSITIVE.has(family);
+}
+
+/**
+ * After a privacy flip: refetch the privacy-sensitive queries on screen, and DROP
+ * the off-screen ones — their data was shaped under the old flag, and keeping it
+ * would flash it on a later visit (Back to a board) or seed a card's detail page
+ * with it. Dropped queries simply load fresh when next used.
+ */
+export function invalidatePrivacySensitive(qc: ReturnType<typeof useQueryClient>) {
+  qc.removeQueries({
+    predicate: (q) => isPrivacySensitiveKey(q.queryKey) && q.getObserversCount() === 0,
+  });
+  return qc.invalidateQueries({ predicate: (q) => isPrivacySensitiveKey(q.queryKey) });
+}
+
+function stampOf(c: BajajPrivacyConfig | undefined): number {
+  return c?.updated_at ? Date.parse(c.updated_at) : NaN;
+}
+
+/** Never let an older flag (a GET that left before a save landed) replace a
+ * newer one. Only comparable when both sides carry updated_at (admins). */
+function keepNewerPrivacy(oldData: unknown, newData: unknown): unknown {
+  const oldT = stampOf(oldData as BajajPrivacyConfig | undefined);
+  const newT = stampOf(newData as BajajPrivacyConfig | undefined);
+  if (!Number.isNaN(oldT) && !Number.isNaN(newT) && newT < oldT) return oldData;
+  return replaceEqualDeep(oldData, newData);
+}
+
+export function usePrivacyMode(opts?: { enabled?: boolean }) {
+  // Only an approved Bajaj user can read the flag (others get 403) — gate here
+  // so no caller (settings, detail, export, bookings…) polls for anyone else.
+  const hasBajajUser = useAuthStore((s) => !!s.bajajUser);
   return useQuery<BajajPrivacyConfig>({
     queryKey: ["bajaj", "privacy"],
     queryFn:  () => apiFetch("/api/bajaj/privacy"),
-    staleTime: 30_000,
+    enabled:  (opts?.enabled ?? true) && hasBajajUser,
+    structuralSharing: keepNewerPrivacy,
+    staleTime: 10_000,
     refetchOnWindowFocus: true,
-    // Poll so an open (visible) tab notices another admin's toggle within a
-    // minute. TanStack pauses this while the tab is hidden.
+    // Fallback only — a toggle normally arrives instantly over the realtime
+    // channel (lib/bajaj/privacy-channel.ts). TanStack pauses this while hidden.
     refetchInterval: 60_000,
     refetchIntervalInBackground: false,
     // Non-Bajaj users (e.g. on /chats) get 403 — don't hammer the endpoint.
@@ -149,26 +209,18 @@ export function useUpdatePrivacyMode() {
         headers: { "Content-Type": "application/json" },
         body:    JSON.stringify({ enabled }),
       }),
-    onMutate: async (enabled) => {
-      await qc.cancelQueries({ queryKey: ["bajaj", "privacy"] });
-      const prev = qc.getQueryData<BajajPrivacyConfig>(["bajaj", "privacy"]);
-      qc.setQueryData<BajajPrivacyConfig>(["bajaj", "privacy"], {
-        updated_at: prev?.updated_at ?? null,
-        updated_by: prev?.updated_by ?? null,
-        enabled,
-      });
-      return { prev };
-    },
-    onError: (_err, _enabled, ctx) => {
-      if (ctx?.prev) qc.setQueryData(["bajaj", "privacy"], ctx.prev);
-    },
-    // Every cached work-order / search / export payload was built under the old
-    // flag — refetch them all so masked (or unmasked) data replaces it. Other
-    // server instances cache the flag for up to 5s, so the immediate refetch
-    // may still be served under the old flag; refetch once more after that.
-    onSettled: () => {
-      setTimeout(() => { qc.invalidateQueries({ queryKey: ["bajaj"] }); }, PRIVACY_RESYNC_MS);
-      return qc.invalidateQueries({ queryKey: ["bajaj"] });
+    // No optimistic write to the shared flag: flipping it before the server has
+    // saved made the sync hook refetch work orders under the OLD flag (the
+    // "didn't refresh" bug). The switch shows the pending value via
+    // mutation.variables instead. Cancel any in-flight flag GET so it can't land
+    // after (and overwrite) the confirmed value below.
+    onMutate: () => qc.cancelQueries({ queryKey: ["bajaj", "privacy"] }),
+    // Once the server confirms, store its value — usePrivacySync (app-layout)
+    // sees the change and refetches in this tab — and ping every other open
+    // tab/device to do the same right now.
+    onSuccess: (saved) => {
+      qc.setQueryData<BajajPrivacyConfig>(["bajaj", "privacy"], saved);
+      announceConfigSync();
     },
   });
 }
@@ -177,6 +229,7 @@ export function useUpdatePrivacyMode() {
 // Components pass module_id directly; also accept slug (for board client).
 
 export function useBajajStatuses(moduleIdOrSlug?: string) {
+  const qc = useQueryClient();
   return useQuery<BajajStatus[]>({
     queryKey: ["bajaj", "statuses", moduleIdOrSlug],
     queryFn:  async () => {
@@ -186,8 +239,8 @@ export function useBajajStatuses(moduleIdOrSlug?: string) {
       if (isUUID) {
         return apiFetch(`/api/bajaj/statuses?module_id=${moduleIdOrSlug}`);
       }
-      // It's a slug — resolve to id first
-      const modules: BajajModule[] = await apiFetch("/api/bajaj/modules");
+      // It's a slug — resolve to id via the cached modules list
+      const modules = await ensureModules(qc);
       const mod = modules.find((m) => m.slug === moduleIdOrSlug);
       if (!mod) return [];
       return apiFetch(`/api/bajaj/statuses?module_id=${mod.id}`);
@@ -199,46 +252,99 @@ export function useBajajStatuses(moduleIdOrSlug?: string) {
 // ─── Work Orders ──────────────────────────────────────────────────────────────
 // Return flat array (components don't handle pagination object).
 
-export function useWorkOrders(moduleSlug: string, filters?: WorkOrderFilters) {
+const WO_PAGE_SIZE = 200;
+/** Hard ceiling (50 pages = 10k WOs) guards against an unexpected total. */
+const WO_MAX_PAGES = 50;
+
+type WorkOrderPage = { data: BajajWorkOrder[]; total?: number | null };
+
+export function useWorkOrders(
+  moduleSlug: string,
+  filters?: WorkOrderFilters,
+  opts?: { enabled?: boolean },
+) {
   return useQuery<BajajWorkOrder[]>({
     queryKey: ["bajaj", "work-orders", moduleSlug, filters],
-    queryFn:  async () => {
-      // Page through ALL work orders so a board with >200 rows never silently
-      // drops cards. One request when the module has ≤200 WOs (the common case);
-      // additional pages only when it actually exceeds the page size.
-      const pageSize = 200;
-      const all: BajajWorkOrder[] = [];
-      let page = 1;
-      // Hard ceiling guards against an unexpected loop (50 pages = 10k WOs).
-      for (let i = 0; i < 50; i++) {
-        const result: { data: BajajWorkOrder[]; total?: number } = await apiFetch(
+    enabled:  opts?.enabled ?? true,
+    queryFn:  async ({ signal }) => {
+      // Fetch ALL work orders so a board with >200 rows never silently drops
+      // cards. Page 1 carries the COUNT; the remaining pages (if any) then go
+      // out in parallel with count=none so the server skips re-counting.
+      const fetchPage = (page: number, count?: "none") =>
+        apiFetch<WorkOrderPage>(
           `/api/bajaj/work-orders${buildQS({
-            module:     moduleSlug,
-            statusId:   filters?.statusId,
-            search:     filters?.search,
-            dateFrom:   filters?.dateFrom,
-            dateTo:     filters?.dateTo,
-            month:      filters?.month,
+            module:   moduleSlug,
+            statusId: filters?.statusId,
+            search:   filters?.search,
+            dateFrom: filters?.dateFrom,
+            dateTo:   filters?.dateTo,
+            month:    filters?.month,
             page,
-            pageSize,
-          })}`
+            pageSize: WO_PAGE_SIZE,
+            count,
+          })}`,
+          { signal },
         );
-        all.push(...result.data);
-        const total = result.total ?? all.length;
-        if (result.data.length < pageSize || all.length >= total) break;
-        page++;
+
+      const first = await fetchPage(1);
+      const pages: BajajWorkOrder[][] = [first.data];
+
+      if (first.data.length >= WO_PAGE_SIZE) {
+        if (typeof first.total === "number") {
+          const last = Math.min(WO_MAX_PAGES, Math.ceil(first.total / WO_PAGE_SIZE));
+          const rest = await Promise.all(
+            Array.from({ length: Math.max(0, last - 1) }, (_, i) => fetchPage(i + 2, "none")),
+          );
+          rest.forEach((r) => pages.push(r.data));
+        } else {
+          // No total reported — fall back to walking pages until a short one.
+          for (let page = 2; page <= WO_MAX_PAGES; page++) {
+            const r = await fetchPage(page, "none");
+            pages.push(r.data);
+            if (r.data.length < WO_PAGE_SIZE) break;
+          }
+        }
       }
-      return all;
+
+      // Rows can shift between page reads (offset paging) — drop duplicates so
+      // a card never renders twice.
+      const seen = new Set<string>();
+      return pages.flat().filter((wo) => (seen.has(wo.id) ? false : (seen.add(wo.id), true)));
     },
+    // Month / filter switches on the same board keep showing the previous
+    // cards until the new set arrives (no empty flash); a different board
+    // starts clean so another module's cards never appear.
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === moduleSlug ? prev : undefined,
     staleTime: 30_000,
   });
 }
 
+/** The freshest cached board list row for `id`, so opening a card renders at once. */
+function findCachedWorkOrder(qc: QueryClient, id: string) {
+  let best: { wo: BajajWorkOrder; at: number } | undefined;
+  for (const q of qc.getQueryCache().findAll({ queryKey: ["bajaj", "work-orders"] })) {
+    // An invalidated list (e.g. right after a privacy flip) holds data shaped
+    // under the old flag — never seed a detail page from it.
+    if (q.state.isInvalidated) continue;
+    const list = q.state.data as BajajWorkOrder[] | undefined;
+    if (!Array.isArray(list) || (best && q.state.dataUpdatedAt <= best.at)) continue;
+    const wo = list.find((w) => w.id === id);
+    if (wo) best = { wo, at: q.state.dataUpdatedAt };
+  }
+  return best;
+}
+
 export function useWorkOrder(id: string | null) {
+  const qc = useQueryClient();
   return useQuery<BajajWorkOrder>({
     queryKey: ["bajaj", "work-order", id],
     enabled:  !!id,
-    queryFn:  () => apiFetch(`/api/bajaj/work-orders/${id}`),
+    queryFn:  ({ signal }) => apiFetch(`/api/bajaj/work-orders/${id}`, { signal }),
+    // Seeded from the board list; stamped with the list's fetch time so the
+    // normal staleness rules still refetch the full record in the background.
+    initialData:          () => (id ? findCachedWorkOrder(qc, id)?.wo : undefined),
+    initialDataUpdatedAt: () => (id ? findCachedWorkOrder(qc, id)?.at : undefined),
   });
 }
 

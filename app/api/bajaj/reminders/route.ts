@@ -1,5 +1,7 @@
 /**
  * GET  /api/bajaj/reminders?work_order_id=<id>&module_id=<id>
+ *      Open reminders only — status "done" is excluded server-side (the bell,
+ *      the only consumer, ignores done ones).
  * POST /api/bajaj/reminders
  *
  * Validation: due_at must be in the future.
@@ -10,6 +12,10 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
 import { isPrivacyModeOn, MASK, scrubWoText } from "@/lib/bajaj/privacy";
 import { hasMask, unmaskText, workOrderTitles } from "@/lib/bajaj/privacy-titles";
+
+/** Exactly the columns rowToReminder reads — GET selects these, not "*". */
+const REMINDER_SELECT =
+  "id, work_order_id, module_id, work_order_summary, created_by, created_at, due_at, days_offset, recipients, message, status, sent_at, done_at";
 
 function rowToReminder(r: Record<string, unknown>) {
   return {
@@ -96,18 +102,41 @@ export async function GET(req: NextRequest) {
 
     const sb = createAdminClient();
     // Capped at 500 — the bell only needs the nearest reminders, and an
-    // unbounded select grows without limit as months accumulate.
-    let query = sb.from("bajaj_reminders").select("*").order("due_at").limit(500);
+    // unbounded select grows without limit as months accumulate. Done ones are
+    // dropped in SQL (status is NOT NULL, so neq keeps every other row).
+    let query = sb
+      .from("bajaj_reminders")
+      .select(REMINDER_SELECT)
+      .neq("status", "done")
+      .order("due_at")
+      .limit(500);
     if (woId)     query = query.eq("work_order_id", woId);
     if (moduleId) query = query.eq("module_id", moduleId);
 
-    const [{ data, error }, privacy] = await Promise.all([query, isPrivacyModeOn(sb)]);
+    // Promise.resolve: a PostgREST builder re-sends its request on every
+    // .then(), so wrap it once before chaining the identity lookup off it.
+    const privacyP   = isPrivacyModeOn(sb);
+    const remindersP = Promise.resolve(query);
+    // Privacy mode: the identity lookup starts the moment its inputs exist —
+    // immediately for a single-WO request, else as soon as the reminders land —
+    // instead of after both the list and the flag have been awaited.
+    const tokensP: Promise<Map<string, string[]> | null> = woId
+      ? privacyP.then((on) => (on ? identityTokens(sb, [woId]) : null))
+      : remindersP.then(async ({ data, error }) => {
+          if (error || !(await privacyP)) return null;
+          const ids = [...new Set(
+            ((data ?? []) as Record<string, unknown>[])
+              .map((r) => String(r.work_order_id ?? "")).filter(Boolean),
+          )];
+          return ids.length ? identityTokens(sb, ids) : null;
+        });
+
+    const [{ data, error }, privacy, tokensOrNull] = await Promise.all([remindersP, privacyP, tokensP]);
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    const reminders = (data ?? []).map(rowToReminder);
+    const reminders = ((data ?? []) as Record<string, unknown>[]).map(rowToReminder);
     if (!privacy) return NextResponse.json(reminders);
 
-    const ids    = [...new Set(reminders.map((r) => String(r.work_order_id ?? "")).filter(Boolean))];
-    const tokens = ids.length ? await identityTokens(sb, ids) : new Map<string, string[]>();
+    const tokens = tokensOrNull ?? new Map<string, string[]>();
     return NextResponse.json(
       reminders.map((r) => maskReminder(r, tokens.get(String(r.work_order_id)) ?? [])),
     );

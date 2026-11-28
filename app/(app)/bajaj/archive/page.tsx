@@ -1,36 +1,36 @@
 import { redirect } from "next/navigation";
-import { cookies } from "next/headers";
-import { createServerClient } from "@supabase/ssr";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getArchived } from "@/lib/bajaj/archive";
 import { isPrivacyModeOn, MASK, maskWorkOrderData } from "@/lib/bajaj/privacy";
+import {
+  FALLBACK_ADMIN_EMAIL, getBajajUserRow, getCurrentUserEmail,
+} from "@/lib/bajaj/permissions";
 import { ArchiveClient } from "@/components/bajaj/ArchiveClient";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Archive — Bajaj Logistics" };
 
+async function isApproved(email: string): Promise<boolean> {
+  if (email.toLowerCase() === FALLBACK_ADMIN_EMAIL) return true;
+  const row = await getBajajUserRow(email);
+  return !!row && row.status === "approved";
+}
+
 export default async function BajajArchivePage() {
-  const cookieStore = await cookies();
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: () => {} } }
-  );
-
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user?.email) redirect("/login");
-
-  const { data: bajajUser } = await supabase
-    .from("bajaj_users")
-    .select("status")
-    .eq("email", user.email)
-    .maybeSingle();
-
-  if (!bajajUser || bajajUser.status !== "approved") redirect("/bajaj/home");
+  // JWT verified locally (getClaims, no Auth round trip). Only a signed-in
+  // user gets past this line, so the data load can safely start now and
+  // overlap the (cached) approval check — nothing is rendered until it passes.
+  const email = await getCurrentUserEmail();
+  if (!email) redirect("/login");
 
   // One admin client for both reads; the privacy flag runs alongside the fetch.
   const sb = createAdminClient();
-  const [rows, privacy] = await Promise.all([getArchived(sb), isPrivacyModeOn(sb)]);
+  const dataP = Promise.all([getArchived(sb), isPrivacyModeOn(sb)]);
+  dataP.catch(() => {}); // re-awaited below; never an unhandled rejection on redirect
+
+  if (!(await isApproved(email))) redirect("/bajaj/home");
+
+  const [rows, privacy] = await dataP;
 
   // Privacy mode: mask at the props boundary only — getArchived() is shared
   // with restore paths that must keep seeing the real values.

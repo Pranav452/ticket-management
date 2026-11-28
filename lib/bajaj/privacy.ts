@@ -7,8 +7,8 @@
  * every work-order response, so it sits behind a short per-instance cache
  * (globalThis — survives dev recompiles, same pattern as the Google token in
  * lib/bajaj/google-sheets.ts). On Vercel each instance keeps its own copy, so a
- * toggle reaches other instances within TTL_MS (5s — kept short to shrink the
- * window where another instance still serves the old flag).
+ * toggle reaches other instances within TTL_MS (1s — kept short so a flip is
+ * effectively instant everywhere).
  *
  * Masking helpers live in lib/bajaj/privacy-mask.ts (client-safe) and are
  * re-exported here so routes import one module.
@@ -20,7 +20,10 @@ import { createAdminClient } from "@/lib/supabase/admin";
 export * from "@/lib/bajaj/privacy-mask";
 
 export const PRIVACY_KEY = "bajaj_privacy_mode";
-const TTL_MS = 5_000;
+// Short on purpose: a toggle must reach every instance almost at once. The read
+// is a single-row PK lookup that routes run in parallel with their main query,
+// so a 1s TTL just dedupes bursts. Clients resync after PRIVACY_RESYNC_MS (1.5s).
+const TTL_MS = 1_000;
 
 export interface PrivacyConfig {
   enabled: boolean;

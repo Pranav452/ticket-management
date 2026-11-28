@@ -1,44 +1,37 @@
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
-import { cookies } from "next/headers";
-import { createServerClient } from "@supabase/ssr";
 import { AdminPanel } from "@/components/bajaj/AdminPanel";
 import { missingSheetSyncEnv } from "@/lib/bajaj/google-sheets";
 import { sheetSyncEnabled } from "@/lib/bajaj/sheet-sources";
+import {
+  FALLBACK_ADMIN_EMAIL, getBajajUserRow, getCurrentUserEmail, isAdminRole,
+} from "@/lib/bajaj/permissions";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Admin — Bajaj Logistics" };
 
-const ADMIN_ROLES = ["superadmin", "admin"];
+/** Approved admin/superadmin (or the hardcoded fallback owner). */
+async function isApprovedAdmin(email: string): Promise<boolean> {
+  if (email.toLowerCase() === FALLBACK_ADMIN_EMAIL) return true;
+  const row = await getBajajUserRow(email);
+  return !!row && row.status === "approved" && isAdminRole(row.role);
+}
 
 export default async function BajajAdminPage() {
   /* ── Server-side role guard ─────────────────────────────────────────────── */
-  const cookieStore = await cookies();
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: () => {} } }
-  );
+  // JWT verified locally (getClaims, no Auth round trip) + the cached
+  // bajaj_users row — was getUser() (network) followed by a DB read.
+  const email = await getCurrentUserEmail();
+  if (!email) redirect("/login");
 
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user?.email) redirect("/login");
-
-  const { data: bajajUser } = await supabase
-    .from("bajaj_users")
-    .select("role, status")
-    .eq("email", user.email)
-    .maybeSingle();
+  // The sync flag (env check + cached sources config, never rejects) is only
+  // a boolean for the panel — start it alongside the role check.
+  const syncEnabledP = sheetSyncEnabled();
 
   // Redirect viewers, operators, unapproved users, and anyone not in the DB
-  if (
-    !bajajUser ||
-    bajajUser.status !== "approved" ||
-    !ADMIN_ROLES.includes(bajajUser.role ?? "")
-  ) {
-    redirect("/bajaj/home");
-  }
+  if (!(await isApprovedAdmin(email))) redirect("/bajaj/home");
 
-  const syncEnabled = await sheetSyncEnabled();
+  const syncEnabled = await syncEnabledP;
 
   return (
     <div className="flex flex-col h-full overflow-hidden" style={{ background: "var(--main-bg)" }}>

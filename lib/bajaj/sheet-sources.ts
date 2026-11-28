@@ -68,20 +68,81 @@ export function envFallbackSource(): SheetSource | null {
   return { month: ENV_FALLBACK_MONTH, label: ENV_FALLBACK_LABEL, sheetId, status: "active" };
 }
 
-/** Full stored config ({ updated_at, sources }); empty config when missing/corrupt. */
-export async function getSheetSourcesConfig(sb: SupabaseClient): Promise<SheetSourcesConfig> {
-  const { data } = await sb
+/* ── per-instance config cache ─────────────────────────────────────────────
+ * The sources config is read by the list / analytics / export / months routes
+ * and the live page on nearly every request (oldestConfiguredMonth), but only
+ * changes when an admin edits it. Cache it per instance for SOURCES_TTL_MS
+ * (globalThis — survives dev recompiles, same pattern as lib/bajaj/privacy.ts).
+ * saveSheetSources busts it on the instance that wrote; other instances pick
+ * the change up within the TTL. Concurrent misses share one in-flight read.
+ * Only successful reads are cached — a DB error is never cached, so the next
+ * call simply reads the DB again. */
+const SOURCES_TTL_MS = 30_000;
+
+type SourcesCacheState = {
+  entry: { value: SheetSourcesConfig; staleAt: number } | null;
+  inflight: Promise<SheetSourcesConfig> | null;
+  /** Bumped on every bust — an in-flight read started before it is not stored. */
+  gen: number;
+};
+const sg = globalThis as typeof globalThis & { __bajajSheetSources?: SourcesCacheState };
+const sourcesCache = (sg.__bajajSheetSources ??= { entry: null, inflight: null, gen: 0 });
+
+function bustSheetSourcesCache(): void {
+  sourcesCache.gen++;
+  sourcesCache.entry = null;
+  sourcesCache.inflight = null;
+}
+
+/** Callers may mutate what they get back — never hand out the cached objects. */
+function cloneConfig(c: SheetSourcesConfig): SheetSourcesConfig {
+  return { updated_at: c.updated_at, sources: c.sources.map((s) => ({ ...s })) };
+}
+
+/** Uncached read. `cacheable` is false when the DB read itself failed. */
+async function readSheetSourcesConfig(
+  sb: SupabaseClient,
+): Promise<{ config: SheetSourcesConfig; cacheable: boolean }> {
+  const { data, error } = await sb
     .from("app_config").select("value").eq("key", SHEET_SOURCES_KEY).maybeSingle();
-  if (!data?.value) return { updated_at: null, sources: [] };
+  if (error) return { config: { updated_at: null, sources: [] }, cacheable: false };
+  if (!data?.value) return { config: { updated_at: null, sources: [] }, cacheable: true };
   try {
     const parsed = JSON.parse(data.value) as { updated_at?: string; sources?: unknown };
     return {
-      updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : null,
-      sources: sanitizeSources(parsed.sources),
+      config: {
+        updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : null,
+        sources: sanitizeSources(parsed.sources),
+      },
+      cacheable: true,
     };
   } catch {
-    return { updated_at: null, sources: [] }; // corrupt stored value — treat as empty
+    // corrupt stored value — treat as empty
+    return { config: { updated_at: null, sources: [] }, cacheable: true };
   }
+}
+
+/** Full stored config ({ updated_at, sources }); empty config when missing/corrupt. */
+export async function getSheetSourcesConfig(sb: SupabaseClient): Promise<SheetSourcesConfig> {
+  const now = Date.now();
+  const hit = sourcesCache.entry;
+  if (hit && hit.staleAt > now) return cloneConfig(hit.value);
+
+  if (!sourcesCache.inflight) {
+    const gen = sourcesCache.gen;
+    const p = readSheetSourcesConfig(sb)
+      .then(({ config, cacheable }) => {
+        if (cacheable && sourcesCache.gen === gen) {
+          sourcesCache.entry = { value: config, staleAt: Date.now() + SOURCES_TTL_MS };
+        }
+        return config;
+      })
+      .finally(() => {
+        if (sourcesCache.inflight === p) sourcesCache.inflight = null;
+      });
+    sourcesCache.inflight = p;
+  }
+  return cloneConfig(await sourcesCache.inflight);
 }
 
 /** Just the configured sources (empty array when the config is missing). */
@@ -94,10 +155,17 @@ export async function saveSheetSources(
   sb: SupabaseClient, sources: SheetSource[],
 ): Promise<SheetSourcesConfig> {
   const payload = { updated_at: new Date().toISOString(), sources };
-  const { error } = await sb
-    .from("app_config")
-    .upsert({ key: SHEET_SOURCES_KEY, value: JSON.stringify(payload) }, { onConflict: "key" });
-  if (error) throw new Error(`Sheet sources save failed: ${error.message}`);
+  // Bust before AND after the write: a read racing the upsert must not
+  // repopulate the cache with the old value.
+  bustSheetSourcesCache();
+  try {
+    const { error } = await sb
+      .from("app_config")
+      .upsert({ key: SHEET_SOURCES_KEY, value: JSON.stringify(payload) }, { onConflict: "key" });
+    if (error) throw new Error(`Sheet sources save failed: ${error.message}`);
+  } finally {
+    bustSheetSourcesCache();
+  }
   return payload;
 }
 

@@ -48,9 +48,18 @@ export async function middleware(request: NextRequest) {
     }
   );
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  // getClaims() verifies the JWT locally against the project's cached ES256
+  // public keys — no network call to Supabase Auth on every request (getUser()
+  // made one). It still refreshes an expired session and writes the cookies.
+  // It can THROW on a malformed/corrupt session cookie — treat that as signed
+  // out (redirect / 401 below) rather than a 500 on every route.
+  let user: object | null = null;
+  try {
+    const { data: claimsData } = await supabase.auth.getClaims();
+    user = claimsData?.claims ?? null;
+  } catch {
+    user = null;
+  }
 
   const isPublicPage = PUBLIC_PATHS.some(
     (p) => pathname === p || pathname.startsWith(p + "/")

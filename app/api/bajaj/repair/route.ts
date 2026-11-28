@@ -14,6 +14,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireAdmin } from "@/lib/bajaj/guards";
+import { verifySessionLive } from "@/lib/bajaj/permissions";
 
 const MODULE_CONFIG: Record<string, { slug: string; canonical: string; variants: string[] }> = {
   bangladesh: { slug: "bangladesh", canonical: "Bangladesh",    variants: ["BANGALDESH", "Bangaldesh", "bangladesh"] },
@@ -30,6 +31,12 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json() as { moduleSlug: string; dryRun?: boolean };
     const { moduleSlug, dryRun = true } = body;
+
+    // A real repair writes data — also confirm the session is not revoked.
+    // (Dry runs are read-only and keep the network-free check above.)
+    if (!dryRun && !(await verifySessionLive())) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
 
     const cfg = MODULE_CONFIG[moduleSlug];
     if (!cfg) {

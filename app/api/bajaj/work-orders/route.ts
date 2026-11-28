@@ -13,6 +13,9 @@
  *   ?includeArchived=1     include archived cards (default: excluded)
  *   ?page=<n>              1-based (default 1)
  *   ?pageSize=<n>          default 50, max 200
+ *   ?count=none            skip the exact COUNT (the slow part on big boards)
+ *                          and return total: null — callers that already know
+ *                          the total from page 1 pass this for later pages
  *
  * Archived cards (data->>archived_at set) are ALWAYS excluded unless
  * includeArchived is passed — boards/analytics/export never show them.
@@ -26,9 +29,6 @@ import { isPrivacyModeOn, maskWorkOrderData } from "@/lib/bajaj/privacy";
 
 export async function GET(req: NextRequest) {
   try {
-    const auth = await requireApprovedUser();
-    if (auth instanceof NextResponse) return auth;
-
     const sp         = req.nextUrl.searchParams;
     const moduleSlug = sp.get("module");
     const statusId   = sp.get("statusId");
@@ -40,11 +40,30 @@ export async function GET(req: NextRequest) {
     const includeArchived = sp.get("includeArchived") === "1";
     const page       = Math.max(1, parseInt(sp.get("page") ?? "1", 10) || 1);
     const pageSize   = Math.min(200, Math.max(1, parseInt(sp.get("pageSize") ?? "50", 10) || 50));
+    const withCount  = sp.get("count") !== "none";
+    const monthOk    = !!month && MONTH_RE.test(month);
 
     const sb = createAdminClient();
-    // Privacy flag — started now so it overlaps the query build / main read
-    // (cached, never rejects). Awaited where needed below.
+    // Cheap cached reads, started alongside the auth check: the privacy flag
+    // (cached ~1s, never rejects) and the oldest configured month (30s cache)
+    // — neither returns anything to the caller until auth has passed.
     const privacyP = isPrivacyModeOn(sb);
+    const oldestP  = monthOk ? oldestConfiguredMonth(sb) : Promise.resolve(null);
+    // A failed sources read must not surface as an unhandled rejection while
+    // auth is still pending; it is re-awaited (and rethrown) below.
+    oldestP.catch(() => {});
+
+    const auth = await requireApprovedUser();
+    if (auth instanceof NextResponse) return auth;
+
+    // Only what the query BUILD depends on is awaited before the SELECT: the
+    // privacy flag only when searching (it changes the searched fields), the
+    // oldest month only when month-filtering. Otherwise the flag overlaps the
+    // main read below.
+    const [privacyForSearch, oldest] = await Promise.all([
+      search ? privacyP : Promise.resolve(false),
+      oldestP,
+    ]);
 
     let query = sb
       .from("bajaj_work_orders")
@@ -52,7 +71,7 @@ export async function GET(req: NextRequest) {
         id, module_id, module_slug, status_id, data, column_order,
         import_batch_id, created_at, updated_at,
         bajaj_statuses ( id, name, color_hex, display_order )
-      `, { count: "exact" });
+      `, withCount ? { count: "exact" } : {});
 
     query = sort === "updated"
       ? query.order("updated_at", { ascending: false })
@@ -68,7 +87,7 @@ export async function GET(req: NextRequest) {
       if (safeSearch) {
         // Privacy mode: never search masked identity fields (wo), so typing a
         // WO number can't confirm it exists via the hit count.
-        const fields = (await privacyP)
+        const fields = privacyForSearch
           ? ["blno", "vslname", "port"]
           : ["wo", "blno", "vslname", "port"];
         query = query.or(fields.map((f) => `data->>${f}.ilike.%${safeSearch}%`).join(","));
@@ -80,8 +99,7 @@ export async function GET(req: NextRequest) {
     if (dateTo)              query = query.lte("data->>stuffing_dt", dateTo);
 
     // Month filter — NULL sheet_month rows belong to the oldest configured month.
-    if (month && MONTH_RE.test(month)) {
-      const oldest = await oldestConfiguredMonth(sb);
+    if (month && monthOk) {
       if (oldest && month === oldest) {
         query = query.or(`data->>sheet_month.eq.${month},data->>sheet_month.is.null`);
       } else {
@@ -118,7 +136,7 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    return NextResponse.json({ data: rows, total: count ?? 0, page, pageSize });
+    return NextResponse.json({ data: rows, total: withCount ? (count ?? 0) : null, page, pageSize });
   } catch (err) {
     console.error("[GET /api/bajaj/work-orders]", err);
     return NextResponse.json({ error: "Failed to fetch work orders" }, { status: 500 });

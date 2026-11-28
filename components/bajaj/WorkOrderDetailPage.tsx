@@ -136,15 +136,6 @@ function ActivityItem({ log }: { log: BajajAuditLog }) {
   );
 }
 
-function countryToSlug(country: string): string {
-  const c = country?.toLowerCase() ?? "";
-  if (c === "sri lanka") return "srilanka";
-  if (c === "nigeria") return "nigeria";
-  if (c === "bangladesh" || c === "bangaldesh") return "bangladesh";
-  if (c === "united kingdom") return "triumph";
-  return "vipar";
-}
-
 // ─── Shared dialog helpers ────────────────────────────────────────────────────
 const DIALOG_INPUT =
   "w-full bg-white dark:bg-[#1a1a1a] border border-gray-200 dark:border-white/10 rounded-lg px-3 py-2 text-[13px] text-gray-800 dark:text-white/90 placeholder-gray-400 dark:placeholder-white/30 focus:outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20 transition-colors";
@@ -408,11 +399,13 @@ export function WorkOrderDetailPage({ workOrderId }: { workOrderId: string }) {
   const addComment      = useAddBajajComment();
   const { bajajUser }   = useAuthStore();
 
-  // Derive module slug from work order country so we fetch the right status IDs
-  const moduleSlug = workOrder
-    ? countryToSlug(String((workOrder.data as Record<string, unknown>)?.country ?? ""))
-    : undefined;
-  const { data: allStatuses = [] } = useBajajStatuses(moduleSlug);
+  // Statuses for the board this WO lives on — its own module_slug (shares the
+  // board's ["bajaj","statuses",slug] cache, so it's usually instant), falling
+  // back to module_id (one direct request). No country → slug derivation, so it
+  // resolves as soon as the WO does (instantly when seeded from a board list).
+  const woModule = workOrder as (typeof workOrder & { module_slug?: string | null }) | undefined;
+  const moduleKey = woModule ? (woModule.module_slug || woModule.module_id || undefined) : undefined;
+  const { data: allStatuses = [] } = useBajajStatuses(moduleKey);
 
   const [showStatusPicker, setShowStatusPicker] = useState(false);
   const [commentText,      setCommentText]      = useState("");

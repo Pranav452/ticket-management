@@ -5,13 +5,12 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getCurrentUserEmail, isAdminEmail } from "@/lib/bajaj/permissions";
+import { requireAdmin } from "@/lib/bajaj/guards";
 
 export async function DELETE(req: NextRequest) {
-  const actorEmail = await getCurrentUserEmail();
-  if (!(await isAdminEmail(actorEmail))) {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
+  // Destructive admin mutation — also confirm the session is not revoked.
+  const auth = await requireAdmin({ verifySession: true });
+  if (auth instanceof NextResponse) return auth;
 
   const moduleSlug = req.nextUrl.searchParams.get("module");
   const sb = createAdminClient();

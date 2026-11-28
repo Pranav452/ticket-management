@@ -39,7 +39,7 @@ export async function GET() {
 
 export async function PUT(req: NextRequest) {
   try {
-    const auth = await requireAdmin();
+    const auth = await requireAdmin({ verifySession: true });
     if (auth instanceof NextResponse) return auth;
 
     const body = (await req.json().catch(() => null)) as { sources?: unknown } | null;

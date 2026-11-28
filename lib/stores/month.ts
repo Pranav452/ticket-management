@@ -75,6 +75,18 @@ export function useMonthList() {
   return query;
 }
 
+/**
+ * True once the default month selection is settled (resolved from the month
+ * list, picked by the user, or the list failed to load — then "all" stands).
+ * Gate month-filtered queries on this so a cold load doesn't first fetch every
+ * month under the initial "all" and then fetch again for the real default.
+ */
+export function useMonthReady(): boolean {
+  const { isError } = useMonthList();
+  const initialized = useMonthStore((s) => s.initialized);
+  return initialized || isError;
+}
+
 /** The active month filter value for queries — undefined means "no filter". */
 export function useSelectedMonthParam(): string | undefined {
   const selected = useMonthStore((s) => s.selectedMonth);

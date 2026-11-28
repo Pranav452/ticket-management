@@ -1,16 +1,17 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Eye, Search, X, SlidersHorizontal, RefreshCw, Star, LayoutGrid, Table2, ChevronDown } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Eye, Search, X, SlidersHorizontal, RefreshCw, Star, LayoutGrid, Table2 } from "lucide-react";
 
 import { WorkOrderBoard } from "@/components/bajaj/WorkOrderBoard";
 import { WorkOrderSpreadsheet } from "@/components/bajaj/WorkOrderSpreadsheet";
 import { useBajajStatuses, useBajajBoardConfig, useWorkOrders } from "@/lib/queries/bajaj";
 import { useAuthStore } from "@/lib/stores/auth-store";
-import { useMonthStore, useSelectedMonthParam } from "@/lib/stores/month";
-import type { WorkOrderFilters } from "@/lib/types/bajaj";
+import { useMonthReady, useMonthStore, useSelectedMonthParam } from "@/lib/stores/month";
+import type { BajajStatus, BajajWorkOrder, WorkOrderFilters } from "@/lib/types/bajaj";
 import { ReminderBell } from "@/components/bajaj/ReminderBell";
 import { MonthSelector } from "@/components/bajaj/MonthSelector";
 import { cn } from "@/lib/utils";
@@ -25,6 +26,28 @@ const MODULE_META: Record<string, { name: string; flag: string; port: string }> 
   triumph:    { name: "Triumph",    flag: "⚡", port: "United Kingdom" },
 };
 
+// Fixed 10-stage lifecycle — always shown regardless of DB rows
+const LIFECYCLE: { name: string; color_hex: string }[] = [
+  { name: "Planning",            color_hex: "3b82f6" },
+  { name: "Booking Request",     color_hex: "06b6d4" },
+  { name: "Booking",             color_hex: "8b5cf6" },
+  { name: "Container Allocation",color_hex: "f59e0b" },
+  { name: "SI Filing",           color_hex: "f97316" },
+  { name: "Custom Clearance",    color_hex: "ef4444" },
+  { name: "Gate Open",           color_hex: "ec4899" },
+  { name: "BL Release",          color_hex: "10b981" },
+  { name: "Billing",             color_hex: "6366f1" },
+  { name: "Completed",           color_hex: "22c55e" },
+];
+
+// Stable empty defaults so memoized derivations don't recompute every render.
+const NO_STATUSES: BajajStatus[] = [];
+const NO_WORK_ORDERS: BajajWorkOrder[] = [];
+
+/** Search debounce — typing doesn't stringify every row per keystroke. */
+const SEARCH_DEBOUNCE_MS = 150;
+
+type CardPosition = Pick<BajajWorkOrder, "status_id" | "column_order" | "status">;
 
 interface WorkOrderBoardClientProps { slug: string; }
 
@@ -45,50 +68,58 @@ export function WorkOrderBoardClient({ slug }: WorkOrderBoardClientProps) {
   const [fVessel,       setFVessel]       = useState("");
   const [fHaz,          setFHaz]          = useState("");
 
-  const { data: dbStatuses = [], isLoading: statusLoading } = useBajajStatuses(slug);
-
-  // Fixed 10-stage lifecycle — always shown regardless of DB rows
-  const LIFECYCLE: { name: string; color_hex: string }[] = [
-    { name: "Planning",            color_hex: "3b82f6" },
-    { name: "Booking Request",     color_hex: "06b6d4" },
-    { name: "Booking",             color_hex: "8b5cf6" },
-    { name: "Container Allocation",color_hex: "f59e0b" },
-    { name: "SI Filing",           color_hex: "f97316" },
-    { name: "Custom Clearance",    color_hex: "ef4444" },
-    { name: "Gate Open",           color_hex: "ec4899" },
-    { name: "BL Release",          color_hex: "10b981" },
-    { name: "Billing",             color_hex: "6366f1" },
-    { name: "Completed",           color_hex: "22c55e" },
-  ];
+  const qc = useQueryClient();
+  const { data: dbStatusesData, isLoading: statusLoading } = useBajajStatuses(slug);
+  const dbStatuses = dbStatusesData ?? NO_STATUSES;
 
   // Merge: exact match first, then substring, tracking used IDs to prevent duplicates
-  const usedDbIds = new Set<string>();
-  const statuses = LIFECYCLE.map((stage, i) => {
-    const stageLower = stage.name.toLowerCase();
-    const match =
-      dbStatuses.find((s) => !usedDbIds.has(s.id) && s.name.toLowerCase() === stageLower) ??
-      dbStatuses.find((s) => !usedDbIds.has(s.id) && s.name.toLowerCase().includes(stageLower)) ??
-      dbStatuses.find((s) => !usedDbIds.has(s.id) && stageLower.includes(s.name.toLowerCase()));
-    if (match) usedDbIds.add(match.id);
-    return match ?? {
-      id: `__placeholder_${i}`,
-      module_id: null,
-      name: stage.name,
-      color_hex: stage.color_hex,
-      display_order: i,
-    };
-  });
+  const statuses = useMemo<BajajStatus[]>(() => {
+    const usedDbIds = new Set<string>();
+    return LIFECYCLE.map((stage, i) => {
+      const stageLower = stage.name.toLowerCase();
+      const match =
+        dbStatuses.find((s) => !usedDbIds.has(s.id) && s.name.toLowerCase() === stageLower) ??
+        dbStatuses.find((s) => !usedDbIds.has(s.id) && s.name.toLowerCase().includes(stageLower)) ??
+        dbStatuses.find((s) => !usedDbIds.has(s.id) && stageLower.includes(s.name.toLowerCase()));
+      if (match) usedDbIds.add(match.id);
+      return match ?? {
+        id: `__placeholder_${i}`,
+        module_id: null,
+        name: stage.name,
+        color_hex: stage.color_hex,
+        display_order: i,
+      };
+    });
+  }, [dbStatuses]);
   const { data: boardConfig }  = useBajajBoardConfig(slug);
 
   // Global month filter — "all" shows every workbook month (cards get a badge).
+  // The store starts on "all" until the month list resolves the default, so
+  // hold the fetch until then — otherwise a cold load downloads every month's
+  // work orders, discards them, and downloads again for the real default.
+  const monthReady    = useMonthReady();
   const monthParam    = useSelectedMonthParam();
   const showMonthBadge = useMonthStore((s) => s.selectedMonth) === "all";
-  const { data: workOrders = [], isLoading: woLoading, refetch } =
-    useWorkOrders(slug, { ...filters, month: monthParam });
+  const { data: workOrdersData, isLoading: woFetching, refetch } =
+    useWorkOrders(slug, { ...filters, month: monthParam }, { enabled: monthReady });
+  const workOrders = workOrdersData ?? NO_WORK_ORDERS;
+  // A disabled query isn't "loading" in TanStack v5 — show the loader while the
+  // month is still resolving instead of a flash of empty columns.
+  const woLoading = woFetching || (!monthReady && !workOrdersData);
 
   const meta           = MODULE_META[slug] ?? { name: slug, flag: "🌐", port: "" };
   const cardFaceFields = customFields.length ? customFields : (boardConfig?.card_face_fields ?? ["wo", "brand", "variant", "port", "qty"]);
-  const availableFields = Array.from(new Set(workOrders.flatMap((wo) => Object.keys(wo.data ?? {}))));
+  const availableFields = useMemo(
+    () => Array.from(new Set(workOrders.flatMap((wo) => Object.keys(wo.data ?? {})))),
+    [workOrders],
+  );
+
+  // Debounced copy of the search box — the input itself stays instant.
+  const [searchTerm, setSearchTerm] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setSearchTerm(searchInput), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [searchInput]);
 
   React.useEffect(() => {
     if (typeof window === "undefined") return;
@@ -106,45 +137,128 @@ export function WorkOrderBoardClient({ slug }: WorkOrderBoardClientProps) {
     });
   }
 
-  const distinctVals = (key: string) =>
-    Array.from(new Set(workOrders.map((w) => String((w.data as Record<string, unknown>)?.[key] ?? "").trim()).filter(Boolean))).sort();
-  const countryOpts = distinctVals("country");
-  const agentOpts   = distinctVals("agent");
-  const vesselOpts  = distinctVals("vslname");
+  const { countryOpts, agentOpts, vesselOpts } = useMemo(() => {
+    const distinctVals = (key: string) =>
+      Array.from(new Set(workOrders.map((w) => String((w.data as Record<string, unknown>)?.[key] ?? "").trim()).filter(Boolean))).sort();
+    return {
+      countryOpts: distinctVals("country"),
+      agentOpts:   distinctVals("agent"),
+      vesselOpts:  distinctVals("vslname"),
+    };
+  }, [workOrders]);
 
-  const filteredOrders = workOrders.filter((wo) => {
-    const d = wo.data as Record<string, unknown>;
-    if (searchInput.trim() && !JSON.stringify(d).toLowerCase().includes(searchInput.toLowerCase())) return false;
-    if (fCountry && String(d?.country ?? "") !== fCountry) return false;
-    if (fAgent   && String(d?.agent ?? "")   !== fAgent)   return false;
-    if (fVessel  && String(d?.vslname ?? "")  !== fVessel)  return false;
-    if (fHaz) {
-      const yes = ["YES", "TRUE", "1"].includes(String(d?.haz ?? "").toUpperCase());
-      if (fHaz === "yes" && !yes) return false;
-      if (fHaz === "no"  &&  yes) return false;
-    }
-    return true;
-  });
+  // Lower-cased row text for search — built once per data change, and only
+  // while a search is active.
+  const searching = searchTerm.trim() !== "";
+  const searchIndex = useMemo(
+    () => (searching ? new Map(workOrders.map((wo) => [wo.id, JSON.stringify(wo.data).toLowerCase()])) : null),
+    [workOrders, searching],
+  );
+
+  const filteredOrders = useMemo(() => {
+    const needle = searchTerm.toLowerCase();
+    return workOrders.filter((wo) => {
+      const d = wo.data as Record<string, unknown>;
+      if (searchIndex && !(searchIndex.get(wo.id) ?? "").includes(needle)) return false;
+      if (fCountry && String(d?.country ?? "") !== fCountry) return false;
+      if (fAgent   && String(d?.agent ?? "")   !== fAgent)   return false;
+      if (fVessel  && String(d?.vslname ?? "")  !== fVessel)  return false;
+      if (fHaz) {
+        const yes = ["YES", "TRUE", "1"].includes(String(d?.haz ?? "").toUpperCase());
+        if (fHaz === "yes" && !yes) return false;
+        if (fHaz === "no"  &&  yes) return false;
+      }
+      return true;
+    });
+  }, [workOrders, searchIndex, searchTerm, fCountry, fAgent, fVessel, fHaz]);
+
+  // Latest drag per card — an older drag's rollback/re-apply must never undo a
+  // newer drag of the same card.
+  const dragSeq = useRef(new Map<string, number>());
 
   async function handleDrop(workOrderId: string, newStatusId: string, newOrder: number) {
+    // Every cached list for this board (any month/filter) holds this card.
+    const boardKey = ["bajaj", "work-orders", slug];
+    const seq = (dragSeq.current.get(workOrderId) ?? 0) + 1;
+    dragSeq.current.set(workOrderId, seq);
+    const isLatest = () => dragSeq.current.get(workOrderId) === seq;
+
+    const target = statuses.find((s) => s.id === newStatusId);
+    const moved: CardPosition = { status_id: newStatusId, column_order: newOrder, status: target };
+    const snapshot: { prev?: CardPosition } = {};
+
+    const applyPosition = (pos: CardPosition, capturePrev: boolean) =>
+      qc.setQueriesData<BajajWorkOrder[]>({ queryKey: boardKey }, (old) => {
+        if (!Array.isArray(old)) return old;
+        let hit = false;
+        const next = old.map((wo) => {
+          if (wo.id !== workOrderId) return wo;
+          hit = true;
+          if (capturePrev && !snapshot.prev) {
+            snapshot.prev = { status_id: wo.status_id, column_order: wo.column_order, status: wo.status };
+          }
+          return { ...wo, ...pos };
+        });
+        return hit ? next : old;
+      });
+
+    const rollback = () => {
+      if (snapshot.prev && isLatest()) applyPosition(snapshot.prev, false);
+      // Re-run a board fetch the drop cancelled (see hadFetchInFlight below).
+      if (hadFetchInFlight) qc.invalidateQueries({ queryKey: boardKey });
+    };
+
+    // Stop in-flight board fetches so a stale response can't overwrite the
+    // optimistic move, then move the card immediately. Remember whether one was
+    // running (e.g. right after a month switch, still showing placeholder cards)
+    // — cancelling it reverts that query, so it must be re-run after the save.
+    const hadFetchInFlight = qc.isFetching({ queryKey: boardKey }) > 0;
+    await qc.cancelQueries({ queryKey: boardKey });
+    applyPosition(moved, true);
+
+    const patch = (force: boolean) =>
+      fetch(`/api/bajaj/work-orders/${workOrderId}`, {
+        method:  "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify({ status_id: newStatusId, column_order: newOrder, ...(force ? { force: true } : {}) }),
+      });
+
     try {
       // Admin manual moves are corrections — no move gates (the Google Sheet
       // drives regular card movement via the sync).
-      const res = await fetch(`/api/bajaj/work-orders/${workOrderId}`, {
-        method:  "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body:    JSON.stringify({ status_id: newStatusId, column_order: newOrder }),
-      });
+      let res = await patch(false);
+
+      // Soft block (409 warnings / 422 requiresForce): confirm, then force.
+      if (res.status === 409 || res.status === 422) {
+        const json = await res.clone().json().catch(() => ({}));
+        if (json.requiresForce === true) {
+          const msgs: string[] = Array.isArray(json.warnings)
+            ? json.warnings.map((w: { message: string }) => w.message)
+            : (json.missing ?? []).map((m: string) => `• ${m}`);
+          const confirmed = window.confirm(
+            `⚠️ Business rule warning:\n\n${msgs.join("\n\n")}\n\nMove anyway?`
+          );
+          if (!confirmed) { rollback(); return; }
+          res = await patch(true);
+        }
+      }
 
       if (!res.ok) {
+        rollback();
         const json = await res.json().catch(() => ({}));
         window.alert(`Failed to move card: ${json.error ?? res.statusText}`);
         return;
       }
 
-      // Refresh board
-      refetch();
+      // Saved. No full-board refetch: a background fetch that raced the PATCH
+      // may have landed pre-move data, so re-assert the move (unless the card
+      // was dragged again since). Mark board lists stale without refetching
+      // and drop the single-WO cache so the detail page shows the new status.
+      if (isLatest()) applyPosition(moved, false);
+      qc.invalidateQueries({ queryKey: boardKey, refetchType: hadFetchInFlight ? "active" : "none" });
+      qc.invalidateQueries({ queryKey: ["bajaj", "work-order", workOrderId] });
     } catch (e) {
+      rollback();
       console.error("[handleDrop]", e);
     }
   }
@@ -275,7 +389,7 @@ export function WorkOrderBoardClient({ slug }: WorkOrderBoardClientProps) {
               className="rounded-lg border border-gray-200 dark:border-white/10 bg-white dark:bg-[#1a1a1a] px-2 py-1.5 text-[12px] text-gray-700 dark:text-white/80 focus:border-amber-500 focus:outline-none" />
           </div>
           {hasActiveFilter && (
-            <button onClick={() => { setSearchInput(""); setFilters({}); setFCountry(""); setFAgent(""); setFVessel(""); setFHaz(""); }} className="flex items-center gap-1 text-[11px] text-gray-400 dark:text-white/40 hover:text-amber-600 transition-colors">
+            <button onClick={() => { setSearchInput(""); setSearchTerm(""); setFilters({}); setFCountry(""); setFAgent(""); setFVessel(""); setFHaz(""); }} className="flex items-center gap-1 text-[11px] text-gray-400 dark:text-white/40 hover:text-amber-600 transition-colors">
               <X className="size-3" /> Clear
             </button>
           )}

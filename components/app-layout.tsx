@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { createClient } from "@/lib/supabase/client";
 import { useAuthStore } from "@/lib/stores/auth-store";
-import { usePrivacyMode, PRIVACY_RESYNC_MS } from "@/lib/queries/bajaj";
+import { usePrivacyMode, usePrivacyEpoch, invalidatePrivacySensitive, PRIVACY_RESYNC_MS } from "@/lib/queries/bajaj";
+import { onConfigSync } from "@/lib/bajaj/privacy-channel";
 import {
   BarChart2, ShieldCheck,
   Search,
@@ -104,37 +105,73 @@ function ModuleLink({ module }: { module: typeof MODULES[0] }) {
 // ─── Privacy-mode sync ────────────────────────────────────────────────────────
 // Privacy mode is deliberately silent: no banner or indicator anywhere — only
 // admins see the switch in Settings → Security.
-// Only the admin's own tab invalidates on toggle. Every other tab/device learns
-// of a flip via the polled usePrivacyMode query; when the flag changes after the
-// first successful load, drop every cached Bajaj payload and re-render server
-// pages — then once more after 6s, since server instances cache the flag 5s.
-// Called once from AppLayout (not the banner, which is mounted in two branches).
-function usePrivacySync() {
-  const { data } = usePrivacyMode();
+// Runs only for an approved Bajaj user (`active`); everyone else (e.g. /chats)
+// neither polls the flag nor joins the realtime channel.
+// How a flip reaches every open tab/device:
+//   1. Instant: the saving tab pings the realtime channel (privacy-channel.ts);
+//      every other tab re-reads the flag at once.
+//   2. Fallback: the usePrivacyMode poll (60s, paused while hidden) + focus refetch.
+// When the flag changes after its first successful load, refetch only the
+// privacy-sensitive queries (invalidatePrivacySensitive) and router.refresh()
+// to re-render the current route's server components and clear the client
+// router cache (so Back to live/archive can't show pre-flip HTML). Server
+// instances cache the flag for 1s, so the resync repeats once after
+// PRIVACY_RESYNC_MS (1.5s).
+// Called once from AppLayout.
+function usePrivacySync(active: boolean) {
+  const { data } = usePrivacyMode({ enabled: active });
   const qc       = useQueryClient();
   const router   = useRouter();
-  const enabled  = data?.enabled;
+  const enabled  = active ? data?.enabled : undefined;
   const prevRef  = useRef<boolean | undefined>(undefined);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Realtime ping from the tab that saved a toggle → re-read the flag right now
+  // (the 60s poll / focus refetch are only the fallback).
   useEffect(() => {
-    if (enabled === undefined) return;
+    if (!active) return;
+    return onConfigSync(() => {
+      qc.invalidateQueries({ queryKey: ["bajaj", "privacy"] });
+    });
+  }, [active, qc]);
+
+  useEffect(() => {
+    if (enabled === undefined) {
+      // Signed out / not a Bajaj user: forget the baseline so the next user's
+      // first load isn't mistaken for a flip.
+      if (!active) prevRef.current = undefined;
+      return;
+    }
     const prev = prevRef.current;
     prevRef.current = enabled;
     if (prev === undefined || prev === enabled) return;
 
     const resync = () => {
-      qc.invalidateQueries({ queryKey: ["bajaj"] });
+      // Only queries whose payloads carry masked fields — not the whole cache.
+      invalidatePrivacySensitive(qc);
+      // Re-render the current route's server components (cheap on client-fetched
+      // pages) and drop the client router cache of every other visited route.
       router.refresh();
     };
     resync();
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => { timerRef.current = null; resync(); }, PRIVACY_RESYNC_MS);
-  }, [enabled, qc, router]);
+  }, [active, enabled, qc, router]);
 
   useEffect(() => () => {
     if (timerRef.current) clearTimeout(timerRef.current);
   }, []);
+}
+
+// Mounted only for approved Bajaj users (so it never enables the privacy query
+// for anyone else); calls onFlip whenever the flag flips, and once more after
+// the server-cache resync delay.
+function PrivacyFlipWatcher({ onFlip }: { onFlip: () => void }) {
+  const epoch   = usePrivacyEpoch();
+  const flipRef = useRef(onFlip);
+  useEffect(() => { flipRef.current = onFlip; }, [onFlip]);
+  useEffect(() => { if (epoch > 0) flipRef.current(); }, [epoch]);
+  return null;
 }
 
 // ─── Global Search Result type ────────────────────────────────────────────────
@@ -159,24 +196,44 @@ function SidebarSearch() {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [loading, setLoading] = useState(false);
   const [open,    setOpen]    = useState(false);
+  const [flips,   setFlips]   = useState(0);
+  const bajajUser = useAuthStore((s) => s.bajajUser);
   const wrapRef   = useRef<HTMLDivElement>(null);
   const inputRef  = useRef<HTMLInputElement>(null);
+  const lastQueryRef = useRef("");
+
+  // Privacy flag flipped: pre-flip results must never stay visible. Drop them
+  // now; the search effect below re-runs (via `flips`) without reopening.
+  const onPrivacyFlip = useCallback(() => {
+    setResults([]);
+    setOpen(false);
+    setFlips((n) => n + 1);
+  }, []);
 
   // Debounced search
   useEffect(() => {
-    if (query.length < 2) { setResults([]); setOpen(false); return; }
+    // Re-run caused only by a privacy flip → refresh results in the background.
+    const fromFlip = lastQueryRef.current === query;
+    lastQueryRef.current = query;
+    // Clearing the box must also stop the spinner: a superseded in-flight search
+    // is cancelled below, so its finally{} no longer resets `loading`.
+    if (query.length < 2) { setResults([]); setOpen(false); setLoading(false); return; }
+    let cancelled = false;
+    const ctrl = new AbortController();
     const t = setTimeout(async () => {
       setLoading(true);
       try {
-        const res  = await fetch(`/api/bajaj/search?q=${encodeURIComponent(query)}&limit=12`);
+        const res  = await fetch(`/api/bajaj/search?q=${encodeURIComponent(query)}&limit=12`, { signal: ctrl.signal });
         const data = await res.json();
+        if (cancelled) return;
         setResults(Array.isArray(data) ? data : []);
-        setOpen(true);
-      } catch { setResults([]); }
-      finally { setLoading(false); }
+        if (!fromFlip) setOpen(true);
+      } catch { if (!cancelled) setResults([]); }
+      finally { if (!cancelled) setLoading(false); }
     }, 280);
-    return () => clearTimeout(t);
-  }, [query]);
+    // A superseded (or pre-flip) request must not land after its replacement.
+    return () => { cancelled = true; clearTimeout(t); ctrl.abort(); };
+  }, [query, flips]);
 
   // Close on outside click
   useEffect(() => {
@@ -208,6 +265,7 @@ function SidebarSearch() {
 
   return (
     <div ref={wrapRef} className="px-2 pt-2.5 pb-1 relative">
+      {bajajUser && <PrivacyFlipWatcher onFlip={onPrivacyFlip} />}
       <div className={cn(
         "flex items-center gap-2 rounded-md px-2.5 py-1.5 transition-colors",
         open ? "ring-1 ring-amber-500/40" : ""
@@ -298,7 +356,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
   const router    = useRouter();
   const clearAuth = useAuthStore((s) => s.clearAuth);
   const bajajUser = useAuthStore((s) => s.bajajUser);
-  usePrivacySync();
+  usePrivacySync(!!bajajUser);
 
   async function handleSignOut() {
     const supabase = createClient();

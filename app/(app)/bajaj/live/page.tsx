@@ -1,11 +1,12 @@
 import { redirect } from "next/navigation";
-import { cookies } from "next/headers";
-import { createServerClient } from "@supabase/ssr";
 import { Manrope } from "next/font/google";
 
 import { createAdminClient } from "@/lib/supabase/admin";
 import { MONTH_RE, resolveSheetSources } from "@/lib/bajaj/sheet-sources";
 import { isPrivacyModeOn, maskWorkOrderData, scrubWoText } from "@/lib/bajaj/privacy";
+import {
+  FALLBACK_ADMIN_EMAIL, getBajajUserRow, getCurrentUserEmail,
+} from "@/lib/bajaj/permissions";
 import {
   compareByVoyage,
   routesForShipments,
@@ -47,6 +48,8 @@ const BOARD_NAMES: Record<string, string> = {
 };
 
 const CHUNK = 1000;
+/** Hard safety stop — the old sequential loop broke after page index 41. */
+const MAX_PAGES = 42;
 const MAX_CLIENT_ROWS = 250;
 
 type EmbeddedStatus = { name: string | null; display_order: number | null };
@@ -60,60 +63,35 @@ function statusOf(row: Row): StatusMeta | null {
   return { name: s.name, display_order: s.display_order ?? 0 };
 }
 
-export default async function BajajLivePage({
-  searchParams,
-}: {
-  searchParams: Promise<{ month?: string }>;
-}) {
-  // ── auth gate (same pattern as bookings/archive) ──────────────────
-  const cookieStore = await cookies();
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { getAll: () => cookieStore.getAll(), setAll: () => {} } },
-  );
+async function isApproved(email: string): Promise<boolean> {
+  if (email.toLowerCase() === FALLBACK_ADMIN_EMAIL) return true;
+  const row = await getBajajUserRow(email);
+  return !!row && row.status === "approved";
+}
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user?.email) redirect("/login");
-
-  const { data: bajajUser } = await supabase
-    .from("bajaj_users")
-    .select("status")
-    .eq("email", user.email)
-    .maybeSingle();
-
-  if (!bajajUser || bajajUser.status !== "approved") redirect("/bajaj/home");
-
-  // ── month resolution ──────────────────────────────────────────────
-  const sb = createAdminClient();
-  // Privacy flag is independent of the month lookup — read both at once.
-  const [{ sources }, privacy] = await Promise.all([
-    resolveSheetSources(sb),
-    isPrivacyModeOn(sb),
-  ]);
-
-  const allMonths = sources.map((s) => s.month).sort();
-  const activeMonths = sources
-    .filter((s) => s.status === "active")
-    .map((s) => s.month)
-    .sort();
-  const latest = activeMonths[activeMonths.length - 1] ?? allMonths[allMonths.length - 1] ?? null;
-  const oldest = allMonths[0] ?? null;
-
-  const requested = (await searchParams)?.month;
-  const month = requested && MONTH_RE.test(requested) ? requested : latest;
-  const monthLabel = sources.find((s) => s.month === month)?.label ?? month ?? "All months";
-
-  // ── paginated fetch (table exceeds PostgREST's 1000-row ceiling) ───
-  const rows: Row[] = [];
-  for (let page = 0; ; page++) {
+/**
+ * Every non-archived work order of `month` (all months when null), newest
+ * update first. The table exceeds PostgREST's 1000-row ceiling, so it is read
+ * in CHUNK pages: page 0 carries an exact count, then every remaining page is
+ * fetched IN PARALLEL (was: one sequential round trip per 1000 rows). Like the
+ * old loop, a failed page ends the list at the rows read before it.
+ */
+async function fetchMonthRows(
+  sb: ReturnType<typeof createAdminClient>,
+  month: string | null,
+  oldest: string | null,
+): Promise<Row[]> {
+  const pageQuery = (page: number, withCount: boolean) => {
     let q = sb
       .from("bajaj_work_orders")
-      .select("id, module_slug, status_id, updated_at, data, bajaj_statuses(name, display_order)")
+      .select(
+        "id, module_slug, status_id, updated_at, data, bajaj_statuses(name, display_order)",
+        withCount ? { count: "exact" } : {},
+      )
       .is("data->>archived_at", null)
       .order("updated_at", { ascending: false })
+      // Tiebreaker so parallel range pages never overlap or skip equal timestamps.
+      .order("id", { ascending: true })
       .range(page * CHUNK, page * CHUNK + CHUNK - 1);
 
     if (month) {
@@ -123,14 +101,84 @@ export default async function BajajLivePage({
           ? q.or(`data->>sheet_month.eq.${month},data->>sheet_month.is.null`)
           : q.eq("data->>sheet_month", month);
     }
+    return q;
+  };
 
-    const { data, error } = await q;
+  const first = await pageQuery(0, true);
+  if (first.error) return [];
+  const rows: Row[] = (first.data ?? []) as unknown as Row[];
+  if (rows.length < CHUNK) return rows;
+
+  // Remaining pages, all at once. The count can lag rows inserted meanwhile,
+  // so a full last page falls through to the sequential tail below.
+  let next = 1;
+  if (first.count != null) {
+    const pages = Math.min(MAX_PAGES, Math.ceil(first.count / CHUNK));
+    const rest = await Promise.all(
+      Array.from({ length: Math.max(0, pages - 1) }, (_, i) => pageQuery(i + 1, false)),
+    );
+    for (const { data, error } of rest) {
+      if (error) return rows;
+      const batch = (data ?? []) as unknown as Row[];
+      rows.push(...batch);
+      next++;
+      if (batch.length < CHUNK) return rows;
+    }
+  }
+
+  // Count unavailable (or outgrown): continue one page at a time.
+  for (let page = next; page < MAX_PAGES; page++) {
+    const { data, error } = await pageQuery(page, false);
     if (error) break;
     const batch = (data ?? []) as unknown as Row[];
     rows.push(...batch);
     if (batch.length < CHUNK) break;
-    if (page > 40) break; // hard safety stop
   }
+  return rows;
+}
+
+export default async function BajajLivePage({
+  searchParams,
+}: {
+  searchParams: Promise<{ month?: string }>;
+}) {
+  // ── auth gate (same pattern as bookings/archive) ──────────────────
+  // JWT verified locally (getClaims, no Auth round trip). Only a signed-in
+  // user gets past this line, so the data load starts now and overlaps the
+  // (cached) approval check — nothing is rendered until that check passes.
+  const email = await getCurrentUserEmail();
+  if (!email) redirect("/login");
+
+  const sb = createAdminClient();
+  const loadP = (async () => {
+    // ── month resolution ──────────────────────────────────────────────
+    // Privacy flag is independent of the month lookup — read all at once.
+    const [{ sources }, privacy, sp] = await Promise.all([
+      resolveSheetSources(sb),
+      isPrivacyModeOn(sb),
+      searchParams,
+    ]);
+
+    const allMonths = sources.map((s) => s.month).sort();
+    const activeMonths = sources
+      .filter((s) => s.status === "active")
+      .map((s) => s.month)
+      .sort();
+    const latest = activeMonths[activeMonths.length - 1] ?? allMonths[allMonths.length - 1] ?? null;
+    const oldest = allMonths[0] ?? null;
+
+    const requested = sp?.month;
+    const month = requested && MONTH_RE.test(requested) ? requested : latest;
+    const monthLabel = sources.find((s) => s.month === month)?.label ?? month ?? "All months";
+
+    const rows = await fetchMonthRows(sb, month, oldest);
+    return { privacy, monthLabel, rows };
+  })();
+  loadP.catch(() => {}); // re-awaited below; never an unhandled rejection on redirect
+
+  if (!(await isApproved(email))) redirect("/bajaj/home");
+
+  const { privacy, monthLabel, rows } = await loadP;
 
   // ── privacy mode ──────────────────────────────────────────────────
   // Mask the jsonb BEFORE the builders run, so every derived prop (id, search

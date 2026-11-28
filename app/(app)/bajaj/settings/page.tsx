@@ -75,7 +75,11 @@ export default function SettingsPage() {
   const isAdmin = bajajUser?.role === "admin" || bajajUser?.role === "superadmin";
   const privacy       = usePrivacyMode();
   const updatePrivacy = useUpdatePrivacyMode();
-  const privacyOn     = privacy.data?.enabled ?? false;
+  // While saving, show the requested value so the switch flips instantly; the
+  // shared flag only changes once the server confirms (see useUpdatePrivacyMode).
+  const privacyOn     = updatePrivacy.isPending
+    ? Boolean(updatePrivacy.variables)
+    : (privacy.data?.enabled ?? false);
 
   const [tab, setTab] = useState<Tab>("profile");
   const [notifications, setNotifications] = useState<NotifPrefs>(DEFAULT_NOTIF);
@@ -119,11 +123,9 @@ export default function SettingsPage() {
   }
 
   function togglePrivacy() {
-    updatePrivacy.mutate(!privacyOn, {
-      // Server-rendered pages (live map, archive) read the flag on render —
-      // refresh so they re-render masked/unmasked without a hard reload.
-      onSuccess: () => router.refresh(),
-    });
+    // The layout's usePrivacySync refetches masked data (and re-renders the
+    // server-rendered pages) as soon as the server confirms the new value.
+    updatePrivacy.mutate(!privacyOn);
   }
 
   async function handlePasswordReset() {
