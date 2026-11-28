@@ -12,6 +12,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { BookOpen, DollarSign, Search, RefreshCw, Plus, Pencil, Trash2, Loader2, AlertTriangle } from "lucide-react";
 import { useSelectedMonthParam } from "@/lib/stores/month";
 import { MonthSelector } from "@/components/bajaj/MonthSelector";
+import { usePrivacyEpoch } from "@/lib/queries/bajaj";
 import { cn } from "@/lib/utils";
 
 type Tab = "bookings" | "rates";
@@ -60,6 +61,9 @@ export function BajajBookingsClient() {
   // Global month filter — bookings live per workbook month
   // (app_config "bajaj_bookings:<YYYY-MM>"); no month = legacy/current key.
   const month = useSelectedMonthParam();
+  // Bumps when the privacy flag flips (not on first load) — refetch so the list
+  // is re-served masked/unmasked under the new flag.
+  const privacyEpoch = usePrivacyEpoch();
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -111,7 +115,7 @@ export function BajajBookingsClient() {
     }
   }
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => { load(); }, [load, privacyEpoch]);
 
   const filteredBookings = useMemo(() => {
     if (!search.trim()) return bookings;

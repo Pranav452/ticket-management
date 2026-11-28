@@ -16,6 +16,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
 import { MONTH_RE } from "@/lib/bajaj/sheet-sources";
+import { isPrivacyModeOn, MASK, scrubWoText } from "@/lib/bajaj/privacy";
 
 const KEY = { bookings: "bajaj_bookings", rates: "bajaj_rate_card" } as const;
 
@@ -37,11 +38,28 @@ export async function GET(req: NextRequest) {
   }
 
   const sb = createAdminClient();
-  const { data } = await sb.from("app_config").select("value").eq("key", key).maybeSingle();
+  // Privacy flag only matters for bookings (the rate card is never masked — it
+  // is edited and PUT back wholesale). Read in parallel with the blob.
+  const [{ data }, privacy] = await Promise.all([
+    sb.from("app_config").select("value").eq("key", key).maybeSingle(),
+    type === "bookings" ? isPrivacyModeOn(sb) : Promise.resolve(false),
+  ]);
   if (!data?.value) return NextResponse.json({ updated_at: null, rows: [], grid: [] });
 
   try {
-    return NextResponse.json(JSON.parse(data.value));
+    const parsed = JSON.parse(data.value);
+    if (privacy && Array.isArray(parsed?.rows)) {
+      // Privacy mode: hide the WO ref (and "WO 123"-style mentions in the
+      // remark). Response-only; bookings are never written back from here.
+      parsed.rows = (parsed.rows as Record<string, unknown>[]).map((r) => {
+        if (!r || typeof r !== "object") return r;
+        const out = { ...r };
+        if (out.wo_ref != null && String(out.wo_ref).trim() !== "") out.wo_ref = MASK;
+        if (typeof out.remark === "string") out.remark = scrubWoText(out.remark);
+        return out;
+      });
+    }
+    return NextResponse.json(parsed);
   } catch {
     return NextResponse.json({ error: "Corrupt reference data" }, { status: 500 });
   }

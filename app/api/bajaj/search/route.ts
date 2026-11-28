@@ -11,11 +11,22 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
+import { isPrivacyModeOn, isMaskedKey, maskWorkOrderData } from "@/lib/bajaj/privacy";
 
 const SEARCH_FIELDS = [
   "wo", "variant", "vslname", "container_no", "blno", "booking_no",
   "sbno", "agent", "port", "consignee", "transporter", "remark",
 ];
+
+// Free-text fields that may quote a WO number or vehicle ("WO 5471067 delayed").
+const FREE_TEXT_FIELDS: ReadonlySet<string> = new Set(["remark"]);
+
+// Privacy mode: identity fields — and free text that can quote them — are never
+// matched server-side, so typing a real WO number / variant can't be used as a
+// lookup oracle against masked results.
+const PRIVATE_SEARCH_FIELDS = SEARCH_FIELDS.filter(
+  (f) => !isMaskedKey(f) && !FREE_TEXT_FIELDS.has(f),
+);
 
 const MODULE_META: Record<string, { name: string; flag: string }> = {
   vipar:      { name: "VIPAR",      flag: "🌐" },
@@ -26,7 +37,9 @@ const MODULE_META: Record<string, { name: string; flag: string }> = {
 };
 
 export async function GET(req: NextRequest) {
-  const auth = await requireApprovedUser();
+  const sb = createAdminClient();
+  // Flag read (5s cached) runs alongside the auth check — the filter below needs it.
+  const [auth, privacy] = await Promise.all([requireApprovedUser(), isPrivacyModeOn(sb)]);
   if (auth instanceof NextResponse) return auth;
 
   const q     = req.nextUrl.searchParams.get("q")?.trim() ?? "";
@@ -39,11 +52,9 @@ export async function GET(req: NextRequest) {
   if (!safeQ || safeQ.length < 2)
     return NextResponse.json([]);
 
-  const sb = createAdminClient();
-
   // Build OR filter across all searchable fields using PostgREST JSONB syntax.
   // Correct format: data->>fieldname.ilike.%value% (no quotes around field name)
-  const orClauses = SEARCH_FIELDS
+  const orClauses = (privacy ? PRIVATE_SEARCH_FIELDS : SEARCH_FIELDS)
     .map(f => `data->>${f}.ilike.%${safeQ}%`)
     .join(",");
 
@@ -58,7 +69,8 @@ export async function GET(req: NextRequest) {
   if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
   const results = (data ?? []).map(wo => {
-    const d       = wo.data as Record<string, unknown>;
+    const raw     = wo.data as Record<string, unknown>;
+    const d       = privacy ? maskWorkOrderData(raw) : raw;
     const status  = Array.isArray(wo.bajaj_statuses) ? wo.bajaj_statuses[0] : wo.bajaj_statuses;
     const meta    = MODULE_META[wo.module_slug] ?? { name: wo.module_slug, flag: "📦" };
     return {

@@ -3,6 +3,7 @@
  *   ?module=<slug>         filter by module_slug
  *   ?statusId=<uuid>       filter by status
  *   ?search=<text>         searches WO, BL no, vessel name, port inside data jsonb
+ *                          (WO is skipped while privacy mode is on)
  *   ?dateFrom=<YYYY-MM-DD> stuffing-date (data->>stuffing_dt) range filter
  *   ?dateTo=<YYYY-MM-DD>
  *   ?sort=updated          order by updated_at desc (default: column_order asc)
@@ -21,6 +22,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
 import { MONTH_RE, oldestConfiguredMonth } from "@/lib/bajaj/sheet-sources";
+import { isPrivacyModeOn, maskWorkOrderData } from "@/lib/bajaj/privacy";
 
 export async function GET(req: NextRequest) {
   try {
@@ -40,6 +42,9 @@ export async function GET(req: NextRequest) {
     const pageSize   = Math.min(200, Math.max(1, parseInt(sp.get("pageSize") ?? "50", 10) || 50));
 
     const sb = createAdminClient();
+    // Privacy flag — started now so it overlaps the query build / main read
+    // (cached, never rejects). Awaited where needed below.
+    const privacyP = isPrivacyModeOn(sb);
 
     let query = sb
       .from("bajaj_work_orders")
@@ -60,9 +65,14 @@ export async function GET(req: NextRequest) {
       // data->>'wo') — quoted paths silently match nothing. Strip characters
       // that break the .or() clause grammar first.
       const safeSearch = search.replace(/[,()]/g, " ").replace(/\s+/g, " ").trim();
-      if (safeSearch) query = query.or(
-        `data->>wo.ilike.%${safeSearch}%,data->>blno.ilike.%${safeSearch}%,data->>vslname.ilike.%${safeSearch}%,data->>port.ilike.%${safeSearch}%`
-      );
+      if (safeSearch) {
+        // Privacy mode: never search masked identity fields (wo), so typing a
+        // WO number can't confirm it exists via the hit count.
+        const fields = (await privacyP)
+          ? ["blno", "vslname", "port"]
+          : ["wo", "blno", "vslname", "port"];
+        query = query.or(fields.map((f) => `data->>${f}.ilike.%${safeSearch}%`).join(","));
+      }
     }
     // Date range keys off the stuffing date — the sheet populates stuffing_dt
     // on real rows (wodt is effectively never present).
@@ -87,7 +97,7 @@ export async function GET(req: NextRequest) {
     const to   = from + pageSize - 1;
     query = query.range(from, to);
 
-    const { data, error, count } = await query;
+    const [{ data, error, count }, privacyOn] = await Promise.all([query, privacyP]);
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
 
     const rows = (data ?? []).map((r) => {
@@ -99,7 +109,7 @@ export async function GET(req: NextRequest) {
         module_id:       r.module_id,
         module_slug:     r.module_slug,
         status_id:       r.status_id ?? null,
-        data:            r.data ?? {},
+        data:            privacyOn ? maskWorkOrderData(r.data ?? {}) : (r.data ?? {}),
         column_order:    r.column_order ?? 0,
         import_batch_id: r.import_batch_id ?? null,
         created_at:      r.created_at,

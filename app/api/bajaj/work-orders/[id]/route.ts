@@ -11,6 +11,11 @@
  *  2. BL 48-hour alert — fires after any save if sailing date passed 48h with no BL
  *  3. SI Cutoff escalation — fires after save if SI cutoff passed and SI not filed
  *  4. HAZ container restriction — HAZ WOs cannot share containers with non-HAZ (hard block)
+ *
+ * Privacy mode: GET / conflict payloads mask identity fields and rule text is
+ * WO-scrubbed; PATCH refuses "****" placeholders always (identity fields, and
+ * free-text remarks unless unchanged from the stored value), and any
+ * identity-field write while the mode is on. Validation, workflow and audit use real values.
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -24,6 +29,25 @@ import {
   checkHAZContainerRule,
   isHazValue,
 } from "@/lib/bajaj/workflow";
+import {
+  MASK,
+  isPrivacyModeOn,
+  isFreeTextKey,
+  isMaskedKey,
+  isMaskToken,
+  maskWorkOrderData,
+  scrubWoText,
+} from "@/lib/bajaj/privacy";
+
+/**
+ * Privacy-mode scrub for rule/HAZ text sent to the browser. scrubWoText covers
+ * "WO 123" refs and known numbers; the HAZ reasons say "work order 5471067"
+ * (other WO, unknown here), so mask any digit-bearing token after "work order".
+ */
+function scrubRuleText(text: string, knownWos: string[]): string {
+  return scrubWoText(text, knownWos)
+    .replace(/\bwork order\s+(?=[^\s.,;]*\d)[A-Za-z0-9][A-Za-z0-9/_\-]*/gi, "work order ****");
+}
 
 export async function GET(
   _req: NextRequest,
@@ -36,15 +60,18 @@ export async function GET(
     const { id } = await params;
     const sb = createAdminClient();
 
-    const { data, error } = await sb
-      .from("bajaj_work_orders")
-      .select(`
-        id, module_id, module_slug, status_id, data, column_order,
-        import_batch_id, created_at, updated_at,
-        bajaj_statuses ( id, name, color_hex, display_order )
-      `)
-      .eq("id", id)
-      .single();
+    const [{ data, error }, privacyOn] = await Promise.all([
+      sb
+        .from("bajaj_work_orders")
+        .select(`
+          id, module_id, module_slug, status_id, data, column_order,
+          import_batch_id, created_at, updated_at,
+          bajaj_statuses ( id, name, color_hex, display_order )
+        `)
+        .eq("id", id)
+        .single(),
+      isPrivacyModeOn(sb),
+    ]);
 
     if (error) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
@@ -57,7 +84,7 @@ export async function GET(
       module_id:       data.module_id,
       module_slug:     data.module_slug,
       status_id:       data.status_id ?? null,
-      data:            data.data ?? {},
+      data:            privacyOn ? maskWorkOrderData(data.data ?? {}) : (data.data ?? {}),
       column_order:    data.column_order ?? 0,
       import_batch_id: data.import_batch_id ?? null,
       created_at:      data.created_at,
@@ -92,17 +119,59 @@ export async function PATCH(
     const sb         = createAdminClient();
     const force      = body.force === true;
 
-    // ── Fetch current WO (needed for multiple checks below) ─────────────────
-    const { data: currentWO } = await sb
-      .from("bajaj_work_orders")
-      .select("module_id, module_slug, status_id, data, updated_at")
-      .eq("id", id)
-      .single();
+    // ── Privacy write guard (ALWAYS, flag-independent) ──────────────────────
+    // A tab loaded while privacy mode was on still holds "****" after an admin
+    // turns it off — never let that placeholder overwrite a real WO/brand/variant.
+    const incomingKeys = body.data && typeof body.data === "object"
+      ? Object.keys(body.data) : [];
+    if (incomingKeys.some((k) => isMaskedKey(k) && isMaskToken(body.data![k]))) {
+      return NextResponse.json({
+        error:         "Masked values (****) can't be saved. Reload the page and try again.",
+        requiresForce: false,
+      }, { status: 422 });
+    }
+
+    // ── Fetch current WO (needed for multiple checks below) + privacy flag ──
+    const [{ data: currentWO }, privacyOn] = await Promise.all([
+      sb
+        .from("bajaj_work_orders")
+        .select("module_id, module_slug, status_id, data, updated_at")
+        .eq("id", id)
+        .single(),
+      isPrivacyModeOn(sb),
+    ]);
+
+    // Privacy mode on: identity fields are read-only for everyone (admins see
+    // "****" too, so any edit to them would be blind).
+    if (privacyOn && incomingKeys.some(isMaskedKey)) {
+      return NextResponse.json({
+        error:         "Identity fields are locked while privacy mode is on.",
+        requiresForce: false,
+      }, { status: 422 });
+    }
 
     const moduleSlug  = currentWO?.module_slug ?? "";
     const moduleId    = currentWO?.module_id   ?? "";
     const curStatusId = currentWO?.status_id   ?? null;
     const prevData    = (currentWO?.data ?? {}) as Record<string, unknown>;
+    // Real WO number of this card — scrubbed out of rule text in privacy mode.
+    const knownWos    = prevData["wo"] != null ? [String(prevData["wo"])] : [];
+
+    // ── Privacy write guard for free text (ALWAYS, flag-independent) ────────
+    // A remark shown scrubbed ("WO **** delayed") and saved back would replace
+    // the real text. Refuse "****" in free text unless the stored value is
+    // exactly the same string — a remark that genuinely contains "****" still
+    // round-trips unchanged. Runs before the conflict check so a doomed save
+    // isn't offered a force-apply.
+    if (incomingKeys.some((k) => {
+      const v = body.data![k];
+      return isFreeTextKey(k) && typeof v === "string" && v.includes(MASK) && prevData[k] !== v;
+    })) {
+      return NextResponse.json({
+        error:         "Text containing hidden values (****) can't be saved. Turn privacy mode off and reload to edit it.",
+        requiresForce: false,
+      }, { status: 422 });
+    }
 
     // ── Optimistic concurrency check (opt-in) ───────────────────────────────
     // If the client tells us which version it edited (baseUpdatedAt) and the row
@@ -113,7 +182,11 @@ export async function PATCH(
       return NextResponse.json({
         conflict: true,
         error:    "This work order was changed by someone else.",
-        current:  { data: prevData, status_id: curStatusId, updated_at: currentWO.updated_at },
+        current:  {
+          data:       privacyOn ? maskWorkOrderData(prevData) : prevData,
+          status_id:  curStatusId,
+          updated_at: currentWO.updated_at,
+        },
       }, { status: 409 });
     }
 
@@ -139,8 +212,17 @@ export async function PATCH(
           vslname: vslname || null, assy_config: assy_config || null,
           excludeId: id,
         }]);
-        if (warnings.length > 0)
-          return NextResponse.json({ warnings, requiresForce: true }, { status: 409 });
+        if (warnings.length > 0) {
+          // Validation ran on real values; only the text sent back is scrubbed.
+          const out = privacyOn
+            ? warnings.map((w) => ({
+                ...w,
+                message: scrubRuleText(w.message, knownWos),
+                ...(w.detail !== undefined ? { detail: scrubRuleText(w.detail, knownWos) } : {}),
+              }))
+            : warnings;
+          return NextResponse.json({ warnings: out, requiresForce: true }, { status: 409 });
+        }
       }
 
       // ── HAZ container restriction (hard block — no force override) ─────────
@@ -151,7 +233,9 @@ export async function PATCH(
         const hazCheck = await checkHAZContainerRule(sb, id, incomingContainerno, isHAZ);
         if (hazCheck.blocked) {
           return NextResponse.json({
-            error:         hazCheck.reason,
+            error:         privacyOn && hazCheck.reason
+              ? scrubRuleText(hazCheck.reason, knownWos)
+              : hazCheck.reason,
             requiresForce: false, // hard block — HAZ safety cannot be overridden
           }, { status: 422 });
         }

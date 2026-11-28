@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
 import { MONTH_RE, oldestConfiguredMonth } from "@/lib/bajaj/sheet-sources";
+import { isPrivacyModeOn } from "@/lib/bajaj/privacy";
 
 export async function GET(req: NextRequest) {
   try {
@@ -11,6 +12,9 @@ export async function GET(req: NextRequest) {
     const moduleSlug = req.nextUrl.searchParams.get("module") || null;
     const month      = req.nextUrl.searchParams.get("month") || null;
     const sb = createAdminClient();
+    // Privacy flag (5s cached, never throws) — started now, awaited after the
+    // row fetch so it adds no sequential round trip.
+    const privacyP = isPrivacyModeOn(sb);
 
     let woQuery = sb
       .from("bajaj_work_orders")
@@ -129,11 +133,15 @@ export async function GET(req: NextRequest) {
       .slice(0, 10)
       .map(([lineName, containerCount]) => ({ lineName, containerCount }));
 
-    // Top vessels by container count
+    // Top vessels by container count. Privacy mode: no veh fallback, so a
+    // vehicle (brand) name never shows up as a vessel.
+    const privacy = await privacyP;
     const vesselMap = new Map<string, number>();
     for (const wo of rows) {
       const d = wo.data as Record<string, unknown>;
-      const vsl = String(d?.vslname ?? d?.veh ?? "Unknown");
+      const vsl = privacy
+        ? String(d?.vslname ?? "Unknown")
+        : String(d?.vslname ?? d?.veh ?? "Unknown");
       const cont = parseInt(String(d?.cont ?? 0), 10) || 0;
       vesselMap.set(vsl, (vesselMap.get(vsl) ?? 0) + cont);
     }

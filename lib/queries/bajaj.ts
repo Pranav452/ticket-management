@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
   BajajModule,
@@ -79,6 +80,96 @@ export function useUpdateBajajBoardConfig() {
         }),
       }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["bajaj", "board-config"] }),
+  });
+}
+
+// ─── Privacy mode ─────────────────────────────────────────────────────────────
+// Global admin toggle (Settings → Security). Masking itself is server-side; the
+// client only uses the flag for the banner and to keep inline edits locked.
+
+export interface BajajPrivacyConfig {
+  enabled: boolean;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+/** Server instances cache the flag for 5s (lib/bajaj/privacy.ts TTL_MS), so a
+ * refetch right after a flip may still be served under the old flag — every
+ * client resync is repeated once after this delay. */
+export const PRIVACY_RESYNC_MS = 6_000;
+
+export function usePrivacyMode() {
+  return useQuery<BajajPrivacyConfig>({
+    queryKey: ["bajaj", "privacy"],
+    queryFn:  () => apiFetch("/api/bajaj/privacy"),
+    staleTime: 30_000,
+    refetchOnWindowFocus: true,
+    // Poll so an open (visible) tab notices another admin's toggle within a
+    // minute. TanStack pauses this while the tab is hidden.
+    refetchInterval: 60_000,
+    refetchIntervalInBackground: false,
+    // Non-Bajaj users (e.g. on /chats) get 403 — don't hammer the endpoint.
+    retry: false,
+  });
+}
+
+/**
+ * For screens that load with plain fetch() + useState (not TanStack, so the
+ * ["bajaj"] invalidation never reaches them). Returns a counter that bumps when
+ * the flag changes after its first successful load — and once more after
+ * PRIVACY_RESYNC_MS for the server cache. Starts at 0 and does not change when
+ * the flag first resolves, so adding it to effect deps costs no extra fetch.
+ */
+export function usePrivacyEpoch(): number {
+  const enabled = usePrivacyMode().data?.enabled;
+
+  // Track flips during render (React's "adjust state on prop change" pattern)
+  // rather than in an effect, so the bump lands in the same commit.
+  const [track, setTrack] = useState<{ prev: boolean | undefined; flips: number }>({ prev: undefined, flips: 0 });
+  if (enabled !== undefined && enabled !== track.prev) {
+    setTrack({ prev: enabled, flips: track.prev === undefined ? track.flips : track.flips + 1 });
+  }
+
+  const [late, setLate] = useState(0);
+  useEffect(() => {
+    if (track.flips === 0) return;
+    const t = setTimeout(() => setLate((n) => n + 1), PRIVACY_RESYNC_MS);
+    return () => clearTimeout(t);
+  }, [track.flips]);
+
+  return track.flips + late;
+}
+
+export function useUpdatePrivacyMode() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (enabled: boolean) =>
+      apiFetch<BajajPrivacyConfig>("/api/bajaj/privacy", {
+        method:  "PUT",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify({ enabled }),
+      }),
+    onMutate: async (enabled) => {
+      await qc.cancelQueries({ queryKey: ["bajaj", "privacy"] });
+      const prev = qc.getQueryData<BajajPrivacyConfig>(["bajaj", "privacy"]);
+      qc.setQueryData<BajajPrivacyConfig>(["bajaj", "privacy"], {
+        updated_at: prev?.updated_at ?? null,
+        updated_by: prev?.updated_by ?? null,
+        enabled,
+      });
+      return { prev };
+    },
+    onError: (_err, _enabled, ctx) => {
+      if (ctx?.prev) qc.setQueryData(["bajaj", "privacy"], ctx.prev);
+    },
+    // Every cached work-order / search / export payload was built under the old
+    // flag — refetch them all so masked (or unmasked) data replaces it. Other
+    // server instances cache the flag for up to 5s, so the immediate refetch
+    // may still be served under the old flag; refetch once more after that.
+    onSettled: () => {
+      setTimeout(() => { qc.invalidateQueries({ queryKey: ["bajaj"] }); }, PRIVACY_RESYNC_MS);
+      return qc.invalidateQueries({ queryKey: ["bajaj"] });
+    },
   });
 }
 

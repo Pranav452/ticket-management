@@ -11,10 +11,11 @@ import {
 import {
   useWorkOrder, useUpdateWorkOrder, useBajajComments,
   useAddBajajComment, useBajajStatuses,
-  useBajajAuditLogs, useCreateBajajReminder,
+  useBajajAuditLogs, useCreateBajajReminder, usePrivacyEpoch,
 } from "@/lib/queries/bajaj";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { cn } from "@/lib/utils";
+import { MASK, isMaskToken } from "@/lib/bajaj/privacy-mask";
 import type { BajajAuditLog } from "@/lib/types/bajaj";
 
 /* Field keys are the CANONICAL data keys the Google Sheet sync writes
@@ -418,6 +419,7 @@ export function WorkOrderDetailPage({ workOrderId }: { workOrderId: string }) {
   const [showReminder,     setShowReminder]     = useState(false);
   const [showNotify,       setShowNotify]       = useState(false);
   const [allBookings,      setAllBookings]      = useState<Record<string, string>[]>([]);
+  const privacyEpoch = usePrivacyEpoch();
 
   // Data fields are read-only here — the Google Sheet is the single source of
   // truth and the sync would silently overwrite any in-app edit. Admins can
@@ -429,7 +431,9 @@ export function WorkOrderDetailPage({ workOrderId }: { workOrderId: string }) {
     setCommentText("");
   }
 
-  // Booking desk rows (Sheet8), fetched once; matched to this WO below.
+  // Booking desk rows (Sheet8), matched to this WO below. Fetched on mount and
+  // again whenever the privacy flag flips (privacyEpoch), so rows are re-served
+  // masked/unmasked under the new flag.
   useEffect(() => {
     let alive = true;
     fetch("/api/bajaj/reference?type=bookings")
@@ -437,13 +441,15 @@ export function WorkOrderDetailPage({ workOrderId }: { workOrderId: string }) {
       .then((data) => { if (alive) setAllBookings(Array.isArray(data.rows) ? data.rows : []); })
       .catch(() => {});
     return () => { alive = false; };
-  }, []);
+  }, [privacyEpoch]);
 
   // Bookings linked to this work order — matched on the booking's WO Ref or its
-  // booking number == the WO's booking_no.
+  // booking number == the WO's booking_no. In privacy mode wo is "****", and
+  // "****".includes("****") would link every masked booking — so match on
+  // booking_no only.
   const linkedBookings = useMemo(() => {
     const wd = (workOrder?.data ?? {}) as Record<string, unknown>;
-    const woNo  = String(wd.wo ?? "").trim();
+    const woNo  = isMaskToken(wd.wo) ? "" : String(wd.wo ?? "").trim();
     const bkgNo = String(wd.booking_no ?? "").trim();
     if (!woNo && !bkgNo) return [];
     return allBookings.filter((b) => {
@@ -466,7 +472,13 @@ export function WorkOrderDetailPage({ workOrderId }: { workOrderId: string }) {
   const wo           = String(d.wo ?? workOrderId);
   const brand        = d.veh          ? String(d.veh)          : (d.brand   ? String(d.brand)   : "");
   const variant      = d.veh_category ? String(d.veh_category) : (d.variant ? String(d.variant) : "");
-  const title        = [brand, variant].filter(Boolean).join(" · ") || `WO ${wo}`;
+  const titleParts   = [brand, variant].filter(Boolean);
+  // Privacy mode: brand and variant both read "****" — show the mask once.
+  const title        = (titleParts.length > 0 && titleParts.every(isMaskToken) ? MASK : titleParts.join(" · ")) || `WO ${wo}`;
+  // Reminder/email subject: the plain card title from the (possibly masked)
+  // data, e.g. "**** · ****" or "WO ****" in privacy mode. The server swaps the
+  // real title back in (unmaskText) before storing or emailing it.
+  const actionTitle  = titleParts.join(" · ") || `WO ${wo}`;
   // workOrder.status is returned directly by the API — always correct
   // allStatuses lookup is fallback for after a status change (optimistic update)
   const currentStatus = workOrder.status ?? allStatuses.find((s) => s.id === workOrder.status_id) ?? null;
@@ -733,7 +745,7 @@ export function WorkOrderDetailPage({ workOrderId }: { workOrderId: string }) {
         <ReminderDialog
           workOrderId={workOrderId}
           moduleId={workOrder.module_id}
-          defaultSubject={title}
+          defaultSubject={actionTitle}
           defaultEmail={bajajUser?.email ?? ""}
           createdBy={bajajUser?.email ?? null}
           onClose={() => setShowReminder(false)}
@@ -742,7 +754,7 @@ export function WorkOrderDetailPage({ workOrderId }: { workOrderId: string }) {
       {showNotify && (
         <NotifyDialog
           workOrderId={workOrderId}
-          summary={title}
+          summary={actionTitle}
           defaultEmail={bajajUser?.email ?? ""}
           senderName={bajajUser?.full_name ?? bajajUser?.email ?? "Team"}
           onClose={() => setShowNotify(false)}

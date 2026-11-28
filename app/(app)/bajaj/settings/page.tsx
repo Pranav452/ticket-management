@@ -5,10 +5,11 @@ import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import { createClient } from "@/lib/supabase/client";
 import { useAuthStore } from "@/lib/stores/auth-store";
+import { usePrivacyMode, useUpdatePrivacyMode } from "@/lib/queries/bajaj";
 import { cn } from "@/lib/utils";
 import {
   LogOut, User, Shield, Bell, Palette, ChevronRight, Check,
-  Globe, Moon, Sun,
+  Globe, Moon, Sun, EyeOff,
 } from "lucide-react";
 
 type Tab = "profile" | "appearance" | "notifications" | "security";
@@ -48,17 +49,50 @@ function Field({ label, description, children }: { label: string; description?: 
   );
 }
 
+// "3m ago" / "2h ago" for the last day, then a short date ("12 Nov").
+function shortWhen(iso: string | null): string {
+  if (!iso) return "";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return "";
+  const mins = Math.round((Date.now() - t) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  if (mins < 24 * 60) return `${Math.round(mins / 60)}h ago`;
+  return new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+// "On — turned on by a@b.com · 3m ago" (each part dropped when unknown).
+function privacyStatusLine(by: string | null, at: string | null): string {
+  const detail = [by && `turned on by ${by}`, shortWhen(at)].filter(Boolean).join(" · ");
+  return detail ? `On — ${detail}` : "On";
+}
+
 export default function SettingsPage() {
   const router    = useRouter();
   const clearAuth = useAuthStore((s) => s.clearAuth);
   const bajajUser = useAuthStore((s) => s.bajajUser);
   const { theme, setTheme } = useTheme();
+  const isAdmin = bajajUser?.role === "admin" || bajajUser?.role === "superadmin";
+  const privacy       = usePrivacyMode();
+  const updatePrivacy = useUpdatePrivacyMode();
+  const privacyOn     = privacy.data?.enabled ?? false;
 
   const [tab, setTab] = useState<Tab>("profile");
   const [notifications, setNotifications] = useState<NotifPrefs>(DEFAULT_NOTIF);
   const [signOutLoading, setSignOutLoading] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
   const [resetMsg, setResetMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  // Deep link: /bajaj/settings#security (privacy banner "Turn off") opens the
+  // Security tab — on mount and on hash changes while already on this page.
+  useEffect(() => {
+    function syncTabFromHash() {
+      if (window.location.hash === "#security") setTab("security");
+    }
+    syncTabFromHash();
+    window.addEventListener("hashchange", syncTabFromHash);
+    return () => window.removeEventListener("hashchange", syncTabFromHash);
+  }, []);
 
   useEffect(() => {
     try {
@@ -82,6 +116,14 @@ export default function SettingsPage() {
     clearAuth();
     sessionStorage.removeItem("bajaj_user");
     router.push("/login");
+  }
+
+  function togglePrivacy() {
+    updatePrivacy.mutate(!privacyOn, {
+      // Server-rendered pages (live map, archive) read the flag on render —
+      // refresh so they re-render masked/unmasked without a hard reload.
+      onSuccess: () => router.refresh(),
+    });
   }
 
   async function handlePasswordReset() {
@@ -265,6 +307,47 @@ export default function SettingsPage() {
           {/* ── Security tab ────────────────────────────────────────── */}
           {tab === "security" && (
             <div>
+              {/* Global flag (app_config) — admins toggle; everyone else just sees a notice when on. */}
+              {isAdmin ? (
+                <Section
+                  title="Privacy mode"
+                  description="Show work-order numbers, brand and variant as **** for every user — board, spreadsheet, detail, search, live map and exports. Use this when showing the app to a client."
+                >
+                  <Field
+                    label="Hide work-order identity"
+                    description={privacyOn ? privacyStatusLine(privacy.data?.updated_by ?? null, privacy.data?.updated_at ?? null) : "Off"}
+                  >
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={privacyOn}
+                      aria-label="Privacy mode"
+                      onClick={togglePrivacy}
+                      disabled={updatePrivacy.isPending || privacy.isLoading}
+                      className={cn(
+                        "relative w-9 h-5 rounded-full transition-colors disabled:opacity-50",
+                        privacyOn ? "bg-amber-500" : "bg-gray-200 dark:bg-white/10"
+                      )}
+                    >
+                      <span className={cn(
+                        "absolute top-0.5 size-4 rounded-full bg-white shadow transition-transform",
+                        privacyOn ? "translate-x-4" : "translate-x-0.5"
+                      )} />
+                    </button>
+                  </Field>
+                  {updatePrivacy.isError && (
+                    <p className="mt-3 text-[13px] text-red-500 dark:text-red-400">
+                      {updatePrivacy.error instanceof Error ? updatePrivacy.error.message : "Failed to update privacy mode"}
+                    </p>
+                  )}
+                </Section>
+              ) : privacyOn && (
+                <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">
+                  <EyeOff className="size-4 flex-shrink-0 mt-0.5" />
+                  <p>Privacy mode is on — work-order numbers, brand and variant are hidden. Set by an admin.</p>
+                </div>
+              )}
+
               <Section title="Password" description="Manage your authentication settings.">
                 <p className="text-[13px] text-gray-500 dark:text-white/40 mb-4">
                   Password changes are handled through your authentication provider. Use the link below to reset your password.

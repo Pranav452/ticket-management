@@ -56,16 +56,17 @@ export function ReminderBell() {
     setSendingId(reminderId);
     try {
       for (const to of reminder.recipients) {
+        // The server loads the STORED reminder (real values) by reminderId and
+        // builds the email from it. Never relay summary/message text from here:
+        // in privacy mode the list we hold is masked ("****").
         const res = await fetch("/api/bajaj/notify", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             to,
+            reminderId: reminder.id,
             workOrderId: reminder.work_order_id,
-            workOrderSummary: reminder.work_order_summary,
-            message: reminder.message,
             senderName: currentProfile?.full_name ?? currentProfile?.email ?? "Team",
-            subject: `Reminder — ${reminder.work_order_summary}`,
           }),
         });
         if (!res.ok) throw new Error("Failed to send reminder email.");

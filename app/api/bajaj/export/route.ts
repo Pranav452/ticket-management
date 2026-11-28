@@ -11,6 +11,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
 import { MONTH_RE, oldestConfiguredMonth } from "@/lib/bajaj/sheet-sources";
+import { isPrivacyModeOn, maskWorkOrderData } from "@/lib/bajaj/privacy";
 
 export async function GET(req: NextRequest) {
   try {
@@ -20,7 +21,11 @@ export async function GET(req: NextRequest) {
     const moduleSlug = req.nextUrl.searchParams.get("module");
     const month      = req.nextUrl.searchParams.get("month");
     const sb = createAdminClient();
-    const oldest = month && MONTH_RE.test(month) ? await oldestConfiguredMonth(sb) : null;
+    // Privacy flag read in parallel with the month lookup (both independent).
+    const [oldest, privacy] = await Promise.all([
+      month && MONTH_RE.test(month) ? oldestConfiguredMonth(sb) : null,
+      isPrivacyModeOn(sb),
+    ]);
 
     const rows: { id: string; module_slug: string; status: string | null; status_color: string | null; data: Record<string, unknown> }[] = [];
     const PAGE = 1000;
@@ -55,7 +60,10 @@ export async function GET(req: NextRequest) {
           module_slug: r.module_slug,
           status: st?.name ?? null,
           status_color: st?.color_hex ?? null,
-          data: (r.data as Record<string, unknown>) ?? {},
+          // Privacy mode: the downloaded file carries **** for WO / brand / variant.
+          data: privacy
+            ? maskWorkOrderData((r.data as Record<string, unknown>) ?? {})
+            : (r.data as Record<string, unknown>) ?? {},
         });
       }
       if (!data || data.length < PAGE) break;

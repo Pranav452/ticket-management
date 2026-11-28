@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowUp, ArrowDown, ArrowUpDown, ExternalLink } from "lucide-react";
 import type { BajajWorkOrder, BajajStatus } from "@/lib/types/bajaj";
 import { cn } from "@/lib/utils";
+import { isMaskToken } from "@/lib/bajaj/privacy-mask";
 
 /* Column keys are the CANONICAL data keys the Google Sheet sync writes
  * (lib/bajaj/import-map.mjs HEADER_MAP). The grid is a pure read-only view —
@@ -267,7 +268,11 @@ export function WorkOrderSpreadsheet({ workOrders, statuses, isLoading }: WorkOr
             const status = statusMap[wo.status_id ?? ""];
             const isHov  = hovRow === rowIdx;
             const isEven = rowIdx % 2 === 0;
-            const isParts = String(d.veh ?? "").toUpperCase().includes("PART");
+            // Privacy mode masks veh as "****" — fall back to the import-time
+            // category tag (PARTS | FRAMES | VEHICLE) so the row colour survives.
+            const isParts = isMaskToken(d.veh)
+              ? String(d.category ?? "").toUpperCase() === "PARTS"
+              : String(d.veh ?? "").toUpperCase().includes("PART");
 
             const bgClass = isHov
               ? "bg-amber-50 dark:bg-amber-900/20"

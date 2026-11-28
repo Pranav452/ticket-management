@@ -10,6 +10,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { auditExistingViolations } from "@/lib/bajaj/validation";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
 import { MONTH_RE } from "@/lib/bajaj/sheet-sources";
+import { isPrivacyModeOn, deepMask } from "@/lib/bajaj/privacy";
 
 export async function GET(req: NextRequest) {
   try {
@@ -18,10 +19,14 @@ export async function GET(req: NextRequest) {
 
     const month = req.nextUrl.searchParams.get("month");
     const sb = createAdminClient();
-    const result = await auditExistingViolations(
-      sb, month && MONTH_RE.test(month) ? { month } : {},
-    );
-    return NextResponse.json(result);
+    const [result, privacy] = await Promise.all([
+      auditExistingViolations(sb, month && MONTH_RE.test(month) ? { month } : {}),
+      isPrivacyModeOn(sb),
+    ]);
+    // Privacy mode: mask WO numbers in the response only (woA/woB on container
+    // conflicts, workOrders[].wo on vessel violations). The audit carries no
+    // free-text message fields, so there is nothing to scrub.
+    return NextResponse.json(privacy ? deepMask(result, ["woA", "woB"]) : result);
   } catch (err) {
     console.error("[GET /api/bajaj/validation]", err);
     return NextResponse.json({ error: "Failed to run audit" }, { status: 500 });

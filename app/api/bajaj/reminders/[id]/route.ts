@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
+import { hasMask } from "@/lib/bajaj/privacy-titles";
 
 /** Allow the action only if the caller created the reminder or is an admin. */
 async function canModifyReminder(
@@ -42,6 +43,15 @@ export async function PATCH(
 
     if (Object.keys(update).length === 0)
       return NextResponse.json({ error: "Nothing to update" }, { status: 400 });
+
+    // Privacy mode shows reminders masked; text read from that view and sent
+    // back would overwrite the real stored values (which the cron emails) with
+    // "****". Reject it whatever the current flag — a stale tab can send it.
+    if (hasMask(body.message))
+      return NextResponse.json(
+        { error: "Message contains masked work-order details — retype it before saving." },
+        { status: 422 }
+      );
 
     const sb = createAdminClient();
 

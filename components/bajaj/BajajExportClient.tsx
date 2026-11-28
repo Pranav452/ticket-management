@@ -6,9 +6,10 @@
  * themed to the Bajaj amber palette. Excel via exceljs (dynamic import), CSV inline.
  */
 
-import React, { useMemo, useState, useCallback } from "react";
+import React, { useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { Download, Filter, X, Eye, EyeOff, RefreshCw, FileSpreadsheet, FileText } from "lucide-react";
 import { useSelectedMonthParam } from "@/lib/stores/month";
+import { usePrivacyEpoch } from "@/lib/queries/bajaj";
 import { MonthSelector } from "@/components/bajaj/MonthSelector";
 import { cn } from "@/lib/utils";
 
@@ -143,22 +144,43 @@ export function BajajExportClient() {
     ? activeColumns
     : [...activeColumns, { key: "sheet_month", label: "Sheet Month" }];
 
+  // Privacy mode: rows are masked (or not) by the server at fetch time, so rows
+  // fetched before a flip must never be downloadable after it. privacyEpoch
+  // bumps on each flip (and once more after the server-cache delay); drop the
+  // rows and any in-flight fetch, and ask for a fresh fetch.
+  const privacyEpoch = usePrivacyEpoch();
+  const fetchSeqRef  = useRef(0);
+  const [privacyChanged, setPrivacyChanged] = useState(false);
+
+  useEffect(() => {
+    if (privacyEpoch === 0) return;
+    fetchSeqRef.current++;
+    setRows([]);
+    setSelectedIds(new Set());
+    setFetched(false);
+    setLoading(false);
+    setPrivacyChanged(true);
+  }, [privacyEpoch]);
+
   const fetchData = useCallback(async () => {
-    setLoading(true); setError(null); setFetched(false);
+    const seq = ++fetchSeqRef.current;
+    setLoading(true); setError(null); setFetched(false); setPrivacyChanged(false);
     try {
       const qs = new URLSearchParams({ module: moduleSlug });
       if (month) qs.set("month", month);
       const res = await fetch(`/api/bajaj/export?${qs}`);
       if (!res.ok) throw new Error((await res.json()).error ?? "Failed to fetch");
       const json = await res.json();
+      if (seq !== fetchSeqRef.current) return; // superseded (privacy flip / refetch)
       const data: Row[] = json.rows ?? [];
       setRows(data);
       setSelectedIds(new Set(data.map((r) => r.id)));
       setFetched(true);
     } catch (e) {
+      if (seq !== fetchSeqRef.current) return;
       setError(e instanceof Error ? e.message : "Unknown error");
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) setLoading(false);
     }
   }, [moduleSlug, month]);
 
@@ -310,6 +332,7 @@ export function BajajExportClient() {
               {loading ? <><RefreshCw className="size-3.5 animate-spin" /> Loading…</> : <><Filter className="size-3.5" /> Apply &amp; Fetch</>}
             </button>
           </div>
+          {privacyChanged && !loading && <div className="rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">Privacy mode changed — fetch again to export.</div>}
           {error && <div className="rounded-lg border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-3 py-2 text-[12px] text-red-600 dark:text-red-400">{error}</div>}
         </div>
 

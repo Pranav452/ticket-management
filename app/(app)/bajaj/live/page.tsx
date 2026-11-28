@@ -5,6 +5,7 @@ import { Manrope } from "next/font/google";
 
 import { createAdminClient } from "@/lib/supabase/admin";
 import { MONTH_RE, resolveSheetSources } from "@/lib/bajaj/sheet-sources";
+import { isPrivacyModeOn, maskWorkOrderData, scrubWoText } from "@/lib/bajaj/privacy";
 import {
   compareByVoyage,
   routesForShipments,
@@ -87,7 +88,11 @@ export default async function BajajLivePage({
 
   // ── month resolution ──────────────────────────────────────────────
   const sb = createAdminClient();
-  const { sources } = await resolveSheetSources(sb);
+  // Privacy flag is independent of the month lookup — read both at once.
+  const [{ sources }, privacy] = await Promise.all([
+    resolveSheetSources(sb),
+    isPrivacyModeOn(sb),
+  ]);
 
   const allMonths = sources.map((s) => s.month).sort();
   const activeMonths = sources
@@ -127,17 +132,31 @@ export default async function BajajLivePage({
     if (page > 40) break; // hard safety stop
   }
 
+  // ── privacy mode ──────────────────────────────────────────────────
+  // Mask the jsonb BEFORE the builders run, so every derived prop (id, search
+  // haystack, details.wo/veh/veh_category, FleetDot.id) comes out as "****".
+  // These rows are only rendered, never written back.
+  const viewRows: Row[] = privacy
+    ? rows.map((row) => ({ ...row, data: maskWorkOrderData(row.data) }))
+    : rows;
+
   // ── map + rank + cap ──────────────────────────────────────────────
   const now = new Date();
-  const shipments: LiveShipment[] = rows
-    .map((row) =>
-      toLiveShipment(
+  const shipments: LiveShipment[] = viewRows
+    .map((row, i) => {
+      const s = toLiveShipment(
         row,
         statusOf(row),
         BOARD_NAMES[row.module_slug ?? ""] ?? row.module_slug ?? "—",
         now,
-      ),
-    )
+      );
+      // Free-text remarks can quote "WO 12345" — scrub them (plus this row's
+      // real WO number) so the drawer doesn't leak what the fields hide.
+      if (privacy && s.details.remark) {
+        s.details.remark = scrubWoText(s.details.remark, [String(rows[i].data?.wo ?? "")]);
+      }
+      return s;
+    })
     // Under way first, then arrived, then still at the quay. The old rank-only
     // order put COMPLETED rows last, so the 250-row cap sliced off nearly every
     // arrived vessel — the map would draw a green dot the list could not open.
@@ -148,7 +167,7 @@ export default async function BajajLivePage({
   // The MAP gets the whole month, not just the 250 rows the list can hold —
   // seven scalar fields per work order, no journey / details / search blob.
   // Rows whose POD has no sea corridor are dropped (they have no position).
-  const fleet: FleetDot[] = rows
+  const fleet: FleetDot[] = viewRows
     .map((row) =>
       toFleetDot(
         row,

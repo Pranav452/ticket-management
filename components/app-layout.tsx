@@ -3,14 +3,16 @@
 import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { useQueryClient } from "@tanstack/react-query";
 import { createClient } from "@/lib/supabase/client";
 import { useAuthStore } from "@/lib/stores/auth-store";
+import { usePrivacyMode, PRIVACY_RESYNC_MS } from "@/lib/queries/bajaj";
 import {
   BarChart2, ShieldCheck,
   Search,
   PanelLeft, Settings, Globe,
   MessageSquare, Home, Loader2, X,
-  Download, BookOpen, Archive, Ship,
+  Download, BookOpen, Archive, Ship, EyeOff,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { cn } from "@/lib/utils";
@@ -97,6 +99,71 @@ function ModuleLink({ module }: { module: typeof MODULES[0] }) {
       active={active}
     />
   );
+}
+
+// ─── Privacy-mode banner ──────────────────────────────────────────────────────
+// Thin strip at the top of <main> while the global privacy flag is on. Renders
+// nothing when off so the page layout is untouched.
+function PrivacyBanner({ isAdmin }: { isAdmin: boolean }) {
+  const { data } = usePrivacyMode();
+  const pathname = usePathname();
+  if (!data?.enabled) return null;
+
+  // Already on Settings: Next's hash-only navigation uses pushState, which never
+  // fires `hashchange` — set the hash ourselves (or re-announce it if it is
+  // already #security) so the page switches to the Security tab.
+  function onTurnOffClick(e: React.MouseEvent<HTMLAnchorElement>) {
+    if (!pathname.startsWith("/bajaj/settings")) return;
+    e.preventDefault();
+    if (window.location.hash !== "#security") window.location.hash = "security";
+    else window.dispatchEvent(new HashChangeEvent("hashchange"));
+  }
+
+  return (
+    <div className="flex flex-shrink-0 items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[12px] font-medium text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">
+      <EyeOff className="size-3.5 flex-shrink-0" />
+      <span className="flex-1 truncate">Privacy mode is on — WO numbers, brand and variant are hidden.</span>
+      {isAdmin && (
+        <Link href="/bajaj/settings#security" onClick={onTurnOffClick} className="flex-shrink-0 underline underline-offset-2 hover:text-amber-900 dark:hover:text-amber-200">
+          Turn off
+        </Link>
+      )}
+    </div>
+  );
+}
+
+// ─── Privacy-mode sync ────────────────────────────────────────────────────────
+// Only the admin's own tab invalidates on toggle. Every other tab/device learns
+// of a flip via the polled usePrivacyMode query; when the flag changes after the
+// first successful load, drop every cached Bajaj payload and re-render server
+// pages — then once more after 6s, since server instances cache the flag 5s.
+// Called once from AppLayout (not the banner, which is mounted in two branches).
+function usePrivacySync() {
+  const { data } = usePrivacyMode();
+  const qc       = useQueryClient();
+  const router   = useRouter();
+  const enabled  = data?.enabled;
+  const prevRef  = useRef<boolean | undefined>(undefined);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (enabled === undefined) return;
+    const prev = prevRef.current;
+    prevRef.current = enabled;
+    if (prev === undefined || prev === enabled) return;
+
+    const resync = () => {
+      qc.invalidateQueries({ queryKey: ["bajaj"] });
+      router.refresh();
+    };
+    resync();
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => { timerRef.current = null; resync(); }, PRIVACY_RESYNC_MS);
+  }, [enabled, qc, router]);
+
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
 }
 
 // ─── Global Search Result type ────────────────────────────────────────────────
@@ -260,6 +327,8 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
   const router    = useRouter();
   const clearAuth = useAuthStore((s) => s.clearAuth);
   const bajajUser = useAuthStore((s) => s.bajajUser);
+  const isAdmin   = bajajUser?.role === "superadmin" || bajajUser?.role === "admin";
+  usePrivacySync();
 
   async function handleSignOut() {
     const supabase = createClient();
@@ -291,7 +360,10 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
             </Link>
           ))}
         </aside>
-        <main className="bajaj-main flex min-h-0 flex-1 flex-col overflow-hidden rounded-tl-[18px]" style={{ background: "var(--main-bg)" }}>{children}</main>
+        <main className="bajaj-main flex min-h-0 flex-1 flex-col overflow-hidden rounded-tl-[18px]" style={{ background: "var(--main-bg)" }}>
+          <PrivacyBanner isAdmin={isAdmin} />
+          {children}
+        </main>
       </div>
     );
   }
@@ -389,6 +461,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
 
       {/* ── Page content ────────────────────────────────────────────── */}
       <main className="bajaj-main flex min-h-0 flex-1 flex-col overflow-hidden rounded-tl-[18px]" style={{ background: "var(--main-bg)" }}>
+        <PrivacyBanner isAdmin={isAdmin} />
         {children}
       </main>
     </div>

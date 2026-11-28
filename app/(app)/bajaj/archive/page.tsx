@@ -1,7 +1,9 @@
 import { redirect } from "next/navigation";
 import { cookies } from "next/headers";
 import { createServerClient } from "@supabase/ssr";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { getArchived } from "@/lib/bajaj/archive";
+import { isPrivacyModeOn, MASK, maskWorkOrderData } from "@/lib/bajaj/privacy";
 import { ArchiveClient } from "@/components/bajaj/ArchiveClient";
 
 export const dynamic = "force-dynamic";
@@ -26,11 +28,19 @@ export default async function BajajArchivePage() {
 
   if (!bajajUser || bajajUser.status !== "approved") redirect("/bajaj/home");
 
-  const rows = await getArchived();
+  // One admin client for both reads; the privacy flag runs alongside the fetch.
+  const sb = createAdminClient();
+  const [rows, privacy] = await Promise.all([getArchived(sb), isPrivacyModeOn(sb)]);
+
+  // Privacy mode: mask at the props boundary only — getArchived() is shared
+  // with restore paths that must keep seeing the real values.
+  const viewRows = privacy
+    ? rows.map((r) => ({ ...r, wo: r.wo ? MASK : r.wo, data: maskWorkOrderData(r.data) }))
+    : rows;
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <ArchiveClient rows={rows} />
+      <ArchiveClient rows={viewRows} />
     </div>
   );
 }

@@ -8,6 +8,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { requireApprovedUser } from "@/lib/bajaj/guards";
+import { isPrivacyModeOn, MASK, scrubWoText } from "@/lib/bajaj/privacy";
+import { hasMask, unmaskText, workOrderTitles } from "@/lib/bajaj/privacy-titles";
 
 function rowToReminder(r: Record<string, unknown>) {
   return {
@@ -31,6 +33,58 @@ function rowToReminder(r: Record<string, unknown>) {
   };
 }
 
+/** jsonb identity keys read per work order to scrub them out of reminder messages. */
+const IDENTITY_SELECT =
+  "id, wo:data->>wo, veh:data->>veh, veh_category:data->>veh_category, brand:data->>brand, variant:data->>variant";
+const ID_CHUNK = 150; // keeps each .in() URL well under proxy limits
+
+/**
+ * Privacy mode only: real identity values (WO no, brand, variant) of the given
+ * work orders, keyed by id — the default message is "<reason> — <title>", and
+ * free text often names the WO, so the stored summary alone isn't enough to
+ * scrub. A failed lookup just yields fewer tokens (summary scrub still runs).
+ */
+async function identityTokens(
+  sb: ReturnType<typeof createAdminClient>,
+  ids: string[],
+): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += ID_CHUNK) chunks.push(ids.slice(i, i + ID_CHUNK));
+  const results = await Promise.all(
+    chunks.map((c) => sb.from("bajaj_work_orders").select(IDENTITY_SELECT).in("id", c)),
+  );
+  for (const { data, error } of results) {
+    if (error) { console.error("[GET /api/bajaj/reminders] identity lookup", error.message); continue; }
+    for (const row of (data ?? []) as unknown as Record<string, unknown>[]) {
+      const vals = ["wo", "veh", "veh_category", "brand", "variant"]
+        .map((k) => (row[k] == null ? "" : String(row[k]).trim()))
+        .filter(Boolean);
+      out.set(String(row.id), vals);
+    }
+  }
+  return out;
+}
+
+/**
+ * Privacy mode: response-only copy. The summary (a card title) becomes MASK;
+ * the message is scrubbed of WO refs, the reminder's own stored summary and its
+ * " · " parts (default messages embed the title), and the work order's real
+ * WO / brand / variant. Longest tokens first so a full title masks as one "****".
+ */
+function maskReminder(r: ReturnType<typeof rowToReminder>, woTokens: readonly string[] = []) {
+  const summary    = r.work_order_summary;
+  const summaryStr = summary == null ? "" : String(summary).trim();
+  const known = [...new Set([summaryStr, ...summaryStr.split(" · ").map((s) => s.trim()), ...woTokens])]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  return {
+    ...r,
+    work_order_summary: summaryStr !== "" ? MASK : summary,
+    message: typeof r.message === "string" ? scrubWoText(r.message, known) : r.message,
+  };
+}
+
 export async function GET(req: NextRequest) {
   try {
     const auth = await requireApprovedUser();
@@ -47,9 +101,16 @@ export async function GET(req: NextRequest) {
     if (woId)     query = query.eq("work_order_id", woId);
     if (moduleId) query = query.eq("module_id", moduleId);
 
-    const { data, error } = await query;
+    const [{ data, error }, privacy] = await Promise.all([query, isPrivacyModeOn(sb)]);
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    return NextResponse.json((data ?? []).map(rowToReminder));
+    const reminders = (data ?? []).map(rowToReminder);
+    if (!privacy) return NextResponse.json(reminders);
+
+    const ids    = [...new Set(reminders.map((r) => String(r.work_order_id ?? "")).filter(Boolean))];
+    const tokens = ids.length ? await identityTokens(sb, ids) : new Map<string, string[]>();
+    return NextResponse.json(
+      reminders.map((r) => maskReminder(r, tokens.get(String(r.work_order_id)) ?? [])),
+    );
   } catch (err) {
     console.error("[GET /api/bajaj/reminders]", err);
     return NextResponse.json({ error: "Failed to fetch reminders" }, { status: 500 });
@@ -84,22 +145,52 @@ export async function POST(req: NextRequest) {
     const created_by = auth.email;
     const sb         = createAdminClient();
 
-    const { data, error } = await sb
-      .from("bajaj_reminders")
-      .insert({
-        work_order_id, module_id, work_order_summary,
-        created_by, due_at, days_offset,
-        // Store as a native JSON array so the cron's Array.isArray(...) check passes
-        // and scheduled emails actually send. (GET defensively parses either shape.)
-        recipients: Array.isArray(recipients) ? recipients : [],
-        message,
-        status: "pending",
-      })
-      .select()
-      .single();
+    // Text containing the mask was built from a privacy-masked card (or a stale
+    // tab still showing one) — reminders are stored with REAL values, since the
+    // cron emails them later, so put the real title back into both fields.
+    // Never store a mask. No WO read when nothing is masked (privacy-off path
+    // unchanged). Flag read runs in parallel with the WO lookup.
+    const needsUnmask = hasMask(work_order_summary) || hasMask(message);
+    const [privacy, titles] = await Promise.all([
+      isPrivacyModeOn(sb),
+      needsUnmask ? workOrderTitles(sb, String(work_order_id)) : Promise.resolve(null),
+    ]);
+    const summaryToStore = titles && typeof work_order_summary === "string"
+      ? unmaskText(work_order_summary, titles, true)
+      : work_order_summary;
+    const messageToStore = titles && typeof message === "string"
+      ? unmaskText(message, titles, false)
+      : message;
+    if (hasMask(summaryToStore) || hasMask(messageToStore))
+      return NextResponse.json(
+        { error: "Could not resolve the masked work-order details — reload the page and try again." },
+        { status: 422 }
+      );
+
+    const [{ data, error }, tokens] = await Promise.all([
+      sb
+        .from("bajaj_reminders")
+        .insert({
+          work_order_id, module_id, work_order_summary: summaryToStore,
+          created_by, due_at, days_offset,
+          // Store as a native JSON array so the cron's Array.isArray(...) check passes
+          // and scheduled emails actually send. (GET defensively parses either shape.)
+          recipients: Array.isArray(recipients) ? recipients : [],
+          message: messageToStore,
+          status: "pending",
+        })
+        .select()
+        .single(),
+      // Identity values to scrub from the echoed message (privacy on only).
+      privacy ? identityTokens(sb, [String(work_order_id)]) : Promise.resolve(null),
+    ]);
 
     if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    return NextResponse.json(rowToReminder(data as Record<string, unknown>), { status: 201 });
+    const created = rowToReminder(data as Record<string, unknown>);
+    return NextResponse.json(
+      privacy ? maskReminder(created, tokens?.get(String(work_order_id)) ?? []) : created,
+      { status: 201 },
+    );
   } catch (err) {
     console.error("[POST /api/bajaj/reminders]", err);
     return NextResponse.json({ error: "Failed to create reminder" }, { status: 500 });
