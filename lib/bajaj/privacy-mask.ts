@@ -20,6 +20,8 @@ export const MASK = "****";
  */
 export const MASKED_KEYS: readonly string[] = [
   "wo", "WO", "veh", "veh_category", "brand", "Brand", "variant", "Variant",
+  // PO / LC numbers identify the customer order and its letter of credit.
+  "po_no", "lc_no",
 ];
 
 const MASKED_SET: ReadonlySet<string> = new Set(MASKED_KEYS);

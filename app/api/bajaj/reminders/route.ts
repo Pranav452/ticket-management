@@ -41,7 +41,7 @@ function rowToReminder(r: Record<string, unknown>) {
 
 /** jsonb identity keys read per work order to scrub them out of reminder messages. */
 const IDENTITY_SELECT =
-  "id, wo:data->>wo, veh:data->>veh, veh_category:data->>veh_category, brand:data->>brand, variant:data->>variant";
+  "id, wo:data->>wo, veh:data->>veh, veh_category:data->>veh_category, brand:data->>brand, variant:data->>variant, po_no:data->>po_no, lc_no:data->>lc_no";
 const ID_CHUNK = 150; // keeps each .in() URL well under proxy limits
 
 /**
@@ -63,7 +63,7 @@ async function identityTokens(
   for (const { data, error } of results) {
     if (error) { console.error("[GET /api/bajaj/reminders] identity lookup", error.message); continue; }
     for (const row of (data ?? []) as unknown as Record<string, unknown>[]) {
-      const vals = ["wo", "veh", "veh_category", "brand", "variant"]
+      const vals = ["wo", "veh", "veh_category", "brand", "variant", "po_no", "lc_no"]
         .map((k) => (row[k] == null ? "" : String(row[k]).trim()))
         .filter(Boolean);
       out.set(String(row.id), vals);

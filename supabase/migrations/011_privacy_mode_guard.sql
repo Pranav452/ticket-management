@@ -44,7 +44,8 @@
 --        SELECT id, module_id, k AS key, data->>k AS value
 --        FROM bajaj_work_orders,
 --             unnest(ARRAY['wo','WO','veh','veh_category',
---                          'brand','Brand','variant','Variant']) AS k
+--                          'brand','Brand','variant','Variant',
+--                          'po_no','lc_no']) AS k
 --        WHERE data->>k ~ '^[[:space:]]*\*+[[:space:]]*$';
 --
 --   2. Run this file in the Supabase SQL editor (runs as postgres).
@@ -101,7 +102,8 @@ BEGIN
   END IF;
 
   FOREACH k IN ARRAY ARRAY['wo', 'WO', 'veh', 'veh_category',
-                           'brand', 'Brand', 'variant', 'Variant']
+                           'brand', 'Brand', 'variant', 'Variant',
+                           'po_no', 'lc_no']
   LOOP
     v := NEW.data ->> k;
     CONTINUE WHEN v IS NULL OR v !~ '^[[:space:]]*\*+[[:space:]]*$';
