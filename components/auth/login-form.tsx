@@ -6,6 +6,7 @@ import Link from "next/link";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { useAuthStore } from "@/lib/stores/auth-store";
+import { PoweredByNeev } from "@/components/brand/powered-by-neev";
 
 export function LoginForm() {
   const router       = useRouter();
@@ -126,9 +127,12 @@ export function LoginForm() {
           </div>
         </div>
 
-        <p className="text-[11px]" style={{ color: "rgba(255,255,255,0.2)" }}>
-          Manilal / Links — Internal use only
-        </p>
+        <div className="space-y-4">
+          <PoweredByNeev tone="dark" />
+          <p className="text-[11px]" style={{ color: "rgba(255,255,255,0.2)" }}>
+            Manilal / Links — Internal use only
+          </p>
+        </div>
       </div>
 
       {/* Right panel — form */}
@@ -152,6 +156,9 @@ export function LoginForm() {
               </svg>
             </div>
             <p className="text-[15px] font-semibold text-gray-900 dark:text-white">Bajaj Logistics</p>
+          </div>
+          <div className="lg:hidden -mt-6 mb-10">
+            <PoweredByNeev tone="light" />
           </div>
 
           <div className="mb-8">

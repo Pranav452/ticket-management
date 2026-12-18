@@ -16,6 +16,7 @@ import {
   Download, BookOpen, Archive, Ship,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { PoweredByNeev } from "@/components/brand/powered-by-neev";
 import { cn } from "@/lib/utils";
 
 const MODULES = [
@@ -459,6 +460,11 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           <NavItem href="/bajaj/settings" label="Settings" icon={Settings}     active={pathname.startsWith("/bajaj/settings")} />
 
         </nav>
+
+        {/* ── Powered by NEEV ───────────────────────────────────────── */}
+        <div className="px-3 py-2.5" style={{ borderTop: `1px solid ${SB_BORDER}` }}>
+          <PoweredByNeev tone="light" />
+        </div>
 
         {/* ── Bottom footer ─────────────────────────────────────────── */}
         <div className="px-2 py-2 flex items-center gap-1" style={{ borderTop: `1px solid ${SB_BORDER}` }}>
